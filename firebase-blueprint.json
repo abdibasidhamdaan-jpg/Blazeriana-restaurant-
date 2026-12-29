@@ -1,0 +1,142 @@
+{
+  "entities": {
+    "Tenant": {
+      "title": "Restaurant Tenant",
+      "description": "Restaurant branding, theme, tax, exchange rate, and operational configuration.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "restaurantName": { "type": "string", "maxLength": 120 },
+        "appName": { "type": "string", "maxLength": 80 },
+        "location": { "type": "string", "maxLength": 160 },
+        "currency": { "type": "string", "enum": ["USD", "SLSH", "SOS"] },
+        "exchangeRate": { "type": "number" },
+        "taxRate": { "type": "number" },
+        "language": { "type": "string", "enum": ["en", "so", "ar"] },
+        "themeId": { "type": "string", "maxLength": 40 },
+        "darkMode": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "restaurantName", "appName", "currency", "exchangeRate", "taxRate", "language", "updatedAt"]
+    },
+    "StaffMember": {
+      "title": "Staff Member",
+      "description": "Restaurant employee profile with role, permissions, and salted PIN hash.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "manager", "cashier", "waiter", "kitchen", "barista", "inventory", "accountant", "view_print"] },
+        "pinHash": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "online": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "role", "pinHash", "active", "updatedAt"]
+    },
+    "RestaurantTable": {
+      "title": "Restaurant Table",
+      "description": "Dining table with section, capacity, status, and waiter assignment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "number": { "type": "string", "maxLength": 20 },
+        "section": { "type": "string", "enum": ["Indoor", "Terrace", "Garden"] },
+        "seats": { "type": "number" },
+        "status": { "type": "string", "enum": ["available", "occupied", "reserved", "cleaning"] },
+        "assignedWaiterId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "number", "section", "seats", "status", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order routed across Kitchen, Barista, Bakery, and Cashier.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "orderType": { "type": "string", "enum": ["dine-in", "takeaway", "delivery"] },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "ready", "served", "paid", "cancelled", "refunded"] },
+        "subtotal": { "type": "number" },
+        "tax": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "orderNumber", "orderType", "status", "subtotal", "tax", "discount", "total", "updatedAt"]
+    },
+    "CashierShift": {
+      "title": "Cashier Shift",
+      "description": "Cashier shift ledger with opening/closing balances and method totals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "cashierId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openingBalance": { "type": "number" },
+        "closingBalance": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "cashierId", "status", "openingBalance", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "Audit Log Entry",
+      "description": "Immutable audit record of staff actions across terminals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 100 },
+        "action": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "actorName", "action", "createdAt"]
+    },
+    "StateSnapshot": {
+      "title": "Tenant State Record",
+      "description": "Synchronized operational collections document scoped strictly to tenant owner.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "recordType": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "recordType", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Restaurant workspace root settings and branding."
+    },
+    "/tenants/{tenantId}/staff/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Employee roster and hashed credentials."
+    },
+    "/tenants/{tenantId}/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/RestaurantTable" },
+      "description": "Floor tables and waiter lock assignments."
+    },
+    "/tenants/{tenantId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Live POS, KDS, Barista, and Cashier orders."
+    },
+    "/tenants/{tenantId}/shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/CashierShift" },
+      "description": "Cashier shifts and settlement reports."
+    },
+    "/tenants/{tenantId}/records/{recordId}": {
+      "schema": { "$ref": "#/entities/StateSnapshot" },
+      "description": "Tenant-scoped menu, inventory, reservations, expenses, and customer credit records."
+    },
+    "/tenants/{tenantId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only activity log."
+    }
+  }
+}

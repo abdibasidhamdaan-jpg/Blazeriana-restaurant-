@@ -1,0 +1,8 @@
+{
+  "name": "MY RESTAURANT POS",
+  "description": "Premium shared counter restaurant management and POS platform with live multi-terminal sync, Kitchen & Barista KDS, cashier shift controls, inventory, and multilingual support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

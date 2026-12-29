@@ -1,0 +1,100 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --pos-font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --pos-font-body: 'DM Sans', system-ui, sans-serif;
+  --pos-font-mono: 'IBM Plex Mono', monospace;
+  --pos-primary: #2563EB;
+  --pos-primary-hover: #1D4ED8;
+  --pos-navy: #0F172A;
+  --pos-accent-start: #7C3AED;
+  --pos-accent-end: #4F46E5;
+  --pos-surface: #FFFFFF;
+  --pos-canvas: #F1F5F9;
+}
+
+.dark {
+  --pos-surface: #111C35;
+  --pos-canvas: #080E1E;
+}
+
+html, body {
+  font-family: var(--pos-font-body);
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--pos-font-display);
+}
+
+.font-mono-num {
+  font-family: var(--pos-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-pos-gradient {
+  background: linear-gradient(135deg, var(--pos-accent-start), var(--pos-accent-end));
+  color: #ffffff;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), filter 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.btn-pos-gradient:hover {
+  filter: brightness(1.08);
+}
+.btn-pos-gradient:active {
+  transform: scale(0.985);
+}
+
+.pos-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.pos-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.pos-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+.pos-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  .print-area, .print-area * {
+    visibility: visible !important;
+  }
+  .print-area {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: white !important;
+    color: black !important;
+    padding: 0 !important;
+    z-index: 99999 !important;
+    box-shadow: none !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

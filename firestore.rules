@@ -1,0 +1,148 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'hamdaangurey@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isTenantOwner(tenantId) {
+      return isSignedIn() && (
+        isAdmin() ||
+        get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerUid == request.auth.uid
+      );
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll(['ownerUid', 'restaurantName', 'appName', 'currency', 'exchangeRate', 'taxRate', 'language', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'restaurantName', 'appName', 'location', 'phone', 'logoDataUrl', 'currency', 'exchangeRate', 'taxRate', 'language', 'themeId', 'darkMode', 'receiptHeader', 'receiptFooter', 'centralPinHash', 'viewPrintPinHash', 'updatedAt'])
+        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 120
+        && data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 80
+        && (!('location' in data) || (data.location is string && data.location.size() <= 160))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('logoDataUrl' in data) || (data.logoDataUrl is string && data.logoDataUrl.size() <= 120000))
+        && data.currency in ['USD', 'SLSH', 'SOS']
+        && data.exchangeRate is number && data.exchangeRate > 0 && data.exchangeRate <= 1000000
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50
+        && data.language in ['en', 'so', 'ar']
+        && (!('themeId' in data) || (data.themeId is string && data.themeId.size() <= 40))
+        && (!('darkMode' in data) || data.darkMode is bool)
+        && (!('receiptHeader' in data) || (data.receiptHeader is string && data.receiptHeader.size() <= 240))
+        && (!('receiptFooter' in data) || (data.receiptFooter is string && data.receiptFooter.size() <= 240))
+        && (!('centralPinHash' in data) || (data.centralPinHash is string && data.centralPinHash.size() <= 128))
+        && (!('viewPrintPinHash' in data) || (data.viewPrintPinHash is string && data.viewPrintPinHash.size() <= 128))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGenericRecord(data) {
+      return data.keys().hasAll(['ownerUid', 'recordType', 'updatedAt'])
+        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.recordType is string && data.recordType.size() >= 1 && data.recordType.size() <= 40
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'actorName', 'action', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'actorName', 'actorRole', 'action', 'module', 'details', 'createdAt'])
+        && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && (!('actorRole' in data) || (data.actorRole is string && data.actorRole.size() <= 40))
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 160
+        && (!('module' in data) || (data.module is string && data.module.size() <= 60))
+        && (!('details' in data) || (data.details is string && data.details.size() <= 500))
+        && data.createdAt is timestamp;
+    }
+
+    // Connectivity check path
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Admin lookup documents
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow write: if false;
+    }
+
+    // Tenant root
+    match /tenants/{tenantId} {
+      allow get: if isSignedIn() && isValidId(tenantId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(tenantId) && isValidTenant(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(tenantId) && isValidTenant(incoming()) && incoming().ownerUid == existing().ownerUid && (existing().ownerUid == request.auth.uid || isAdmin()) && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(tenantId);
+
+      match /records/{recordId} {
+        allow get: if isValidId(recordId) && isTenantOwner(tenantId);
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() && isValidId(recordId) && isValidGenericRecord(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow update: if isSignedIn() && isValidId(recordId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow delete: if isValidId(recordId) && isTenantOwner(tenantId);
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(logId) && isTenantOwner(tenantId);
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming()) && incoming().ownerUid == request.auth.uid && incoming().createdAt == request.time && isTenantOwner(tenantId);
+        allow update, delete: if false;
+      }
+
+      match /orders/{orderId} {
+        allow get: if isValidId(orderId) && isTenantOwner(tenantId);
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() && isValidId(orderId) && isValidGenericRecord(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow update: if isSignedIn() && isValidId(orderId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow delete: if isAdmin() && isValidId(orderId);
+      }
+
+      match /shifts/{shiftId} {
+        allow get: if isValidId(shiftId) && isTenantOwner(tenantId);
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() && isValidId(shiftId) && isValidGenericRecord(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow update: if isSignedIn() && isValidId(shiftId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time && isTenantOwner(tenantId) && (existing().status != 'closed' || isAdmin());
+        allow delete: if false;
+      }
+
+      match /tables/{tableId} {
+        allow get: if isValidId(tableId) && isTenantOwner(tenantId);
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() && isValidId(tableId) && isValidGenericRecord(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow update: if isSignedIn() && isValidId(tableId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow delete: if isValidId(tableId) && isTenantOwner(tenantId);
+      }
+
+      match /staff/{staffId} {
+        allow get: if isValidId(staffId) && isTenantOwner(tenantId);
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() && isValidId(staffId) && isValidGenericRecord(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow update: if isSignedIn() && isValidId(staffId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time && isTenantOwner(tenantId);
+        allow delete: if isValidId(staffId) && isTenantOwner(tenantId);
+      }
+    }
+  }
+}
