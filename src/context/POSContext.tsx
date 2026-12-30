@@ -2,7 +2,9 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   query,
@@ -12,19 +14,29 @@ import {
 } from 'firebase/firestore';
 import {
   ActiveTerminal,
+  AIBuilderMessage,
+  AIBuilderProposal,
+  AppUpdateEntry,
+  AppVersionSnapshot,
   AuditLogEntry,
   CashierShift,
+  CreditPaymentMethod,
+  CustomDashboardModule,
   Customer,
+  CustomerCreditEntry,
   DEFAULT_LANGUAGES,
   DEFAULT_RECEIPT_CONFIG,
   DEFAULT_RECEIPT_FIELDS,
   DEFAULT_TABLE_SECTIONS,
+  DeploymentRecord,
   ExpenseRecord,
   InventoryItem,
   IssuedReceipt,
   LanguageOption,
+  MediaAsset,
   MenuCategory,
   MenuItem,
+  NavigationOverrides,
   Order,
   OrderItem,
   OrderType,
@@ -54,6 +66,11 @@ import {
   getEffectiveReceiptConfig,
 } from '../lib/receiptBuilder';
 import {
+  canCollectCreditPayments,
+  mergeCustomerRecords,
+  roundMoney,
+} from '../lib/creditReports';
+import {
   INITIAL_CATEGORIES,
   INITIAL_CUSTOMERS,
   INITIAL_EXPENSES,
@@ -70,8 +87,48 @@ import {
 import { hashPinAsync, hashPinSync, playChime, verifyPin } from '../lib/crypto';
 import { isRTL, setRuntimeLanguageConfig } from '../lib/i18n';
 import { auth, db, handleFirestoreError, OperationType, testConnection } from '../lib/firebase';
+import {
+  clearDraftCart,
+  clearSession,
+  createSessionId,
+  fitArrayToFirestoreSize,
+  loadPaymentKeys,
+  loadSession,
+  loadSyncMeta,
+  mergeByIdUpdatedAt,
+  parseTimestampMs,
+  resolveRestoredSession,
+  safeStorageWrite,
+  savePaymentKeys,
+  saveSession,
+  saveSyncMeta,
+  shouldApplyRemoteBundle,
+  STATE_STORAGE_KEY,
+  SyncMeta,
+} from '../lib/persistence';
+import {
+  chunkString,
+  deleteMediaDataLocal,
+  getMediaDataLocal,
+  reassembleChunks,
+  saveMediaDataLocal,
+} from '../lib/mediaStorage';
+import {
+  applyProposalChanges,
+  createVersionSnapshot,
+  DEFAULT_APP_VERSION,
+  rollbackToSnapshot,
+} from '../lib/aiBuilder';
+import {
+  BusinessRulesConfig,
+  calculateOrderTotals,
+  DEFAULT_BUSINESS_RULES,
+  normalizeBusinessRules,
+  validateBusinessRulesPatch,
+  validateDiscountAgainstRules,
+} from '../lib/businessRules';
 
-const STORAGE_KEY = 'my_restaurant_pos_state_v1';
+const STORAGE_KEY = STATE_STORAGE_KEY;
 const BROADCAST_CHANNEL_NAME = 'my_restaurant_pos_sync_v1';
 
 interface PersistedPOSState {
@@ -97,6 +154,14 @@ interface PersistedPOSState {
   receiptSeq: number;
   billSeq: number;
   tableSections: string[];
+  mediaAssets: MediaAsset[];
+  appVersion: string;
+  customModules: CustomDashboardModule[];
+  navigationOverrides: NavigationOverrides;
+  aiHistory: AIBuilderMessage[];
+  appVersions: AppVersionSnapshot[];
+  businessRules: BusinessRulesConfig;
+  deployments: DeploymentRecord[];
 }
 
 function defaultState(): PersistedPOSState {
@@ -164,6 +229,14 @@ function defaultState(): PersistedPOSState {
     receiptSeq: 1,
     billSeq: 1,
     tableSections: [...DEFAULT_TABLE_SECTIONS],
+    mediaAssets: [],
+    appVersion: DEFAULT_APP_VERSION,
+    customModules: [],
+    navigationOverrides: {},
+    aiHistory: [],
+    appVersions: [],
+    businessRules: { ...DEFAULT_BUSINESS_RULES },
+    deployments: [],
   };
 }
 
@@ -216,6 +289,8 @@ function loadInitialState(): PersistedPOSState {
       ...parsed,
       staff: staffList,
       settings: mergedSettings,
+      businessRules: normalizeBusinessRules(parsed.businessRules),
+      deployments: Array.isArray(parsed.deployments) ? parsed.deployments.slice(0, 40) : [],
       issuedReceipts: Array.isArray(parsed.issuedReceipts) ? parsed.issuedReceipts : [],
       printHistory: Array.isArray(parsed.printHistory) ? parsed.printHistory : [],
       receiptSeq: typeof parsed.receiptSeq === 'number' && parsed.receiptSeq > 0 ? parsed.receiptSeq : 1,
@@ -234,6 +309,15 @@ function loadInitialState(): PersistedPOSState {
           ...(parsed.tables || base.tables).map((t) => t.section).filter(Boolean),
         ])
       ),
+      mediaAssets: Array.isArray(parsed.mediaAssets) ? parsed.mediaAssets : [],
+      appVersion: typeof parsed.appVersion === 'string' && parsed.appVersion.trim() ? parsed.appVersion : DEFAULT_APP_VERSION,
+      customModules: Array.isArray(parsed.customModules) ? parsed.customModules : [],
+      navigationOverrides:
+        parsed.navigationOverrides && typeof parsed.navigationOverrides === 'object'
+          ? parsed.navigationOverrides
+          : {},
+      aiHistory: Array.isArray(parsed.aiHistory) ? parsed.aiHistory.slice(-80) : [],
+      appVersions: Array.isArray(parsed.appVersions) ? parsed.appVersions.slice(0, 30) : [],
     };
   } catch {
     return defaultState();
@@ -293,6 +377,9 @@ interface POSContextValue {
   centralUnlocked: boolean;
   viewPrintUnlocked: boolean;
   openShift: CashierShift | null;
+  connectedTerminalsCount: number;
+  liveUpdateBanner: { version: string; summary: string; at: string } | null;
+  dismissLiveUpdateBanner: () => void;
   navigate: (screen: ScreenId) => void;
   setSelectedTableId: (id: string | null) => void;
   setReceiptOrder: (order: Order | null) => void;
@@ -351,7 +438,12 @@ interface POSContextValue {
   recordPurchase: (p: Omit<PurchaseRecord, 'id' | 'createdAt'>) => void;
   upsertSupplier: (s: Supplier) => void;
   upsertCustomer: (c: Customer) => ActionResult;
-  recordCustomerPayment: (customerId: string, amount: number, note: string) => void;
+  recordCustomerPayment: (
+    customerId: string,
+    amount: number,
+    note: string,
+    options?: { method?: CreditPaymentMethod; idempotencyKey?: string }
+  ) => ActionResult;
   upsertReservation: (r: Omit<Reservation, 'id' | 'createdAt'> & { id?: string }) => ActionResult;
   updateReservationStatus: (id: string, status: Reservation['status']) => void;
   addExpense: (e: Omit<ExpenseRecord, 'id' | 'createdBy'>) => void;
@@ -359,15 +451,49 @@ interface POSContextValue {
   markNotificationRead: (id: string) => void;
   markAllNotificationsRead: () => void;
   exportCsvBackup: () => void;
+  upsertMediaAsset: (
+    asset: MediaAsset,
+    fullDataUrl: string,
+    onProgress?: (pct: number) => void
+  ) => Promise<ActionResult>;
+  deleteMediaAsset: (assetId: string) => Promise<ActionResult>;
+  resolveMediaAssetUrl: (assetId: string) => Promise<string | null>;
+  applyLogoFromMedia: (asset: MediaAsset) => ActionResult;
+  assignMediaToMenuItem: (asset: MediaAsset, menuItemId: string) => ActionResult;
+  assignMediaToCategory: (asset: MediaAsset, categoryId: string) => ActionResult;
+  addAIHistoryMessage: (message: AIBuilderMessage) => void;
+  applyAIProposal: (
+    proposal: AIBuilderProposal,
+    options?: { messageId?: string; financialAuthorized?: boolean }
+  ) => ActionResult;
+  deployAIProposalLive: (
+    proposal: AIBuilderProposal,
+    options?: {
+      messageId?: string;
+      financialAuthorized?: boolean;
+      onStatusChange?: (deployment: DeploymentRecord) => void;
+    }
+  ) => Promise<{ ok: boolean; error?: string; deployment?: DeploymentRecord }>;
+  rejectAIProposal: (messageId: string, proposalId: string) => void;
+  createManualBackup: (label: string, summary?: string) => ActionResult;
+  rollbackAppVersion: (versionId: string) => ActionResult;
+  publishAppUpdate: (update: AppUpdateEntry) => ActionResult;
 }
 
 const POSContext = createContext<POSContextValue | null>(null);
 
 export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<PersistedPOSState>(() => loadInitialState());
-  const [currentStaff, setCurrentStaff] = useState<StaffMember | null>(null);
-  const [screen, setScreen] = useState<ScreenId>('login');
-  const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
+  const [bootstrap] = useState(() => {
+    const initial = loadInitialState();
+    const validTableIds = new Set(initial.tables.map((t) => t.id));
+    const restored = resolveRestoredSession(loadSession(), initial.staff, validTableIds);
+    return { initial, restored };
+  });
+
+  const [state, setStateRaw] = useState<PersistedPOSState>(bootstrap.initial);
+  const [currentStaff, setCurrentStaff] = useState<StaffMember | null>(bootstrap.restored.staff);
+  const [screen, setScreen] = useState<ScreenId>(bootstrap.restored.screen);
+  const [selectedTableId, setSelectedTableIdRaw] = useState<string | null>(bootstrap.restored.selectedTableId);
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
   const [activeIssuedReceipt, setActiveIssuedReceipt] = useState<IssuedReceipt | null>(null);
   const [autoPrintPending, setAutoPrintPending] = useState(false);
@@ -375,14 +501,174 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [cloudSyncActive, setCloudSyncActive] = useState(false);
-  const [centralUnlocked, setCentralUnlocked] = useState(false);
-  const [viewPrintUnlocked, setViewPrintUnlocked] = useState(false);
+  const [centralUnlocked, setCentralUnlocked] = useState(bootstrap.restored.centralUnlocked);
+  const [viewPrintUnlocked, setViewPrintUnlocked] = useState(bootstrap.restored.viewPrintUnlocked);
+  const [localSyncTick, setLocalSyncTick] = useState(0);
+  const [connectedTerminalsCount, setConnectedTerminalsCount] = useState(1);
+  const [liveUpdateBanner, setLiveUpdateBanner] = useState<{
+    version: string;
+    summary: string;
+    at: string;
+  } | null>(null);
+  const dismissLiveUpdateBanner = useCallback(() => setLiveUpdateBanner(null), []);
 
   const channelRef = useRef<BroadcastChannel | null>(null);
-  const isRemoteRef = useRef(false);
-  const processedPaymentKeys = useRef<Set<string>>(new Set());
+  const processedPaymentKeys = useRef<Set<string>>(new Set(loadPaymentKeys()));
+  const syncMetaRef = useRef<SyncMeta>(loadSyncMeta());
+  const sessionMetaRef = useRef<{ sessionId: string | null; loggedInAt: string | null }>({
+    sessionId: bootstrap.restored.sessionId,
+    loggedInAt: bootstrap.restored.loggedInAt,
+  });
   const stateRef = useRef(state);
+  const committedStateRef = useRef(state);
+  const currentStaffRef = useRef(currentStaff);
+  const screenRef = useRef(screen);
+  const selectedTableIdRef = useRef(selectedTableId);
+  const centralUnlockedRef = useRef(centralUnlocked);
+  const viewPrintUnlockedRef = useRef(viewPrintUnlocked);
   stateRef.current = state;
+  currentStaffRef.current = currentStaff;
+  screenRef.current = screen;
+  selectedTableIdRef.current = selectedTableId;
+  centralUnlockedRef.current = centralUnlocked;
+  viewPrintUnlockedRef.current = viewPrintUnlocked;
+
+  const persistSessionNow = useCallback(
+    (overrides?: {
+      staff?: StaffMember | null;
+      screen?: ScreenId;
+      selectedTableId?: string | null;
+      centralUnlocked?: boolean;
+      viewPrintUnlocked?: boolean;
+    }) => {
+      const nextStaff = overrides && 'staff' in overrides ? overrides.staff! : currentStaffRef.current;
+      const nextScreen = overrides?.screen ?? screenRef.current;
+      const nextTableId =
+        overrides && 'selectedTableId' in overrides ? overrides.selectedTableId! : selectedTableIdRef.current;
+      const nextCentral = overrides?.centralUnlocked ?? centralUnlockedRef.current;
+      const nextViewPrint = overrides?.viewPrintUnlocked ?? viewPrintUnlockedRef.current;
+
+      if (!nextStaff && !nextCentral && !nextViewPrint) {
+        sessionMetaRef.current = { sessionId: null, loggedInAt: null };
+        clearSession();
+        return;
+      }
+
+      const sessionId = sessionMetaRef.current.sessionId || createSessionId();
+      const loggedInAt = sessionMetaRef.current.loggedInAt || new Date().toISOString();
+      sessionMetaRef.current = { sessionId, loggedInAt };
+      saveSession({
+        sessionId,
+        staffId: nextStaff?.id ?? null,
+        staffName: nextStaff?.name ?? null,
+        staffRole: nextStaff?.role ?? null,
+        screen: nextScreen,
+        selectedTableId: nextTableId,
+        centralUnlocked: nextCentral,
+        viewPrintUnlocked: nextViewPrint,
+        loggedInAt,
+        lastActiveAt: new Date().toISOString(),
+      });
+    },
+    []
+  );
+
+  const markBundlesDirty = useCallback((bundleKeys: string[]) => {
+    if (bundleKeys.length === 0) return;
+    const nowMs = Date.now();
+    const meta = syncMetaRef.current;
+    const nextUpdatedAt = { ...meta.bundleUpdatedAt };
+    const nextDirty = new Set(meta.dirtyBundles);
+    for (const k of bundleKeys) {
+      nextUpdatedAt[k] = nowMs;
+      nextDirty.add(k);
+    }
+    syncMetaRef.current = {
+      bundleUpdatedAt: nextUpdatedAt,
+      dirtyBundles: Array.from(nextDirty),
+    };
+    saveSyncMeta(syncMetaRef.current);
+  }, []);
+
+  const detectChangedBundles = useCallback((prev: PersistedPOSState, next: PersistedPOSState): string[] => {
+    const changed: string[] = [];
+    if (prev.orders !== next.orders) changed.push('orders_bundle');
+    if (prev.tables !== next.tables) changed.push('tables_bundle');
+    if (prev.shifts !== next.shifts) changed.push('shifts_bundle');
+    if (prev.expenses !== next.expenses) changed.push('expenses_bundle');
+    if (prev.purchases !== next.purchases) changed.push('purchases_bundle');
+    if (prev.inventory !== next.inventory) changed.push('inventory_bundle');
+    if (prev.suppliers !== next.suppliers) changed.push('suppliers_bundle');
+    if (prev.customers !== next.customers) changed.push('customers_bundle');
+    if (prev.reservations !== next.reservations) changed.push('reservations_bundle');
+    if (prev.menu !== next.menu) changed.push('menu_bundle');
+    if (prev.categories !== next.categories) changed.push('categories_bundle');
+    if (prev.staff !== next.staff) changed.push('staff_bundle');
+    if (prev.tableSections !== next.tableSections) changed.push('table_sections');
+    if (prev.issuedReceipts !== next.issuedReceipts) changed.push('issued_receipts');
+    if (prev.printHistory !== next.printHistory) changed.push('print_history');
+    if (prev.auditLogs !== next.auditLogs) changed.push('audit_logs_bundle');
+    if (prev.mediaAssets !== next.mediaAssets) changed.push('media_library');
+    if (
+      prev.appVersion !== next.appVersion ||
+      prev.customModules !== next.customModules ||
+      prev.navigationOverrides !== next.navigationOverrides ||
+      prev.appVersions !== next.appVersions ||
+      prev.businessRules !== next.businessRules ||
+      prev.deployments !== next.deployments
+    ) {
+      changed.push('app_builder_bundle');
+    }
+    if (
+      prev.orderSeq !== next.orderSeq ||
+      prev.receiptSeq !== next.receiptSeq ||
+      prev.billSeq !== next.billSeq
+    ) {
+      changed.push('counters_bundle');
+    }
+    return changed;
+  }, []);
+
+  const applyRemoteState = useCallback((updater: React.SetStateAction<PersistedPOSState>) => {
+    const prev = stateRef.current;
+    const next = typeof updater === 'function' ? (updater as (p: PersistedPOSState) => PersistedPOSState)(prev) : updater;
+    stateRef.current = next;
+    committedStateRef.current = next;
+    safeStorageWrite(STORAGE_KEY, next);
+    setStateRaw(next);
+  }, []);
+
+  const setState = useCallback(
+    (updater: React.SetStateAction<PersistedPOSState>) => {
+      const prevCommitted = committedStateRef.current;
+      const base = stateRef.current;
+      const next =
+        typeof updater === 'function'
+          ? (updater as (p: PersistedPOSState) => PersistedPOSState)(base)
+          : updater;
+      if (next === prevCommitted) return;
+      stateRef.current = next;
+      committedStateRef.current = next;
+      safeStorageWrite(STORAGE_KEY, next);
+      const changed = detectChangedBundles(prevCommitted, next);
+      if (changed.length > 0) {
+        markBundlesDirty(changed);
+        setLocalSyncTick((t) => t + 1);
+      }
+      setStateRaw(next);
+      channelRef.current?.postMessage({ type: 'SYNC_STATE', state: next });
+    },
+    [detectChangedBundles, markBundlesDirty]
+  );
+
+  const setSelectedTableId = useCallback(
+    (id: string | null) => {
+      selectedTableIdRef.current = id;
+      setSelectedTableIdRaw(id);
+      persistSessionNow({ selectedTableId: id });
+    },
+    [persistSessionNow]
+  );
 
   const showToast = useCallback((message: string, kind: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now();
@@ -454,108 +740,319 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const recordsQ = query(
       collection(db, 'tenants', tenantId, 'records'),
       where('ownerUid', '==', cloudUser.uid),
-      limit(20)
+      limit(50)
     );
     const unsubRecords = onSnapshot(
       recordsQ,
       (snap) => {
         if (!active) return;
         snap.docChanges().forEach((change) => {
-          if (change.type === 'added' || change.type === 'modified') {
-            const data = change.doc.data() as { recordType?: string; payload?: unknown };
-            if (data.recordType === 'orders' && Array.isArray(data.payload)) {
-              isRemoteRef.current = true;
-              setState((prev) => ({ ...prev, orders: data.payload as Order[] }));
-            } else if (data.recordType === 'tables' && Array.isArray(data.payload)) {
-              isRemoteRef.current = true;
-              setState((prev) => ({ ...prev, tables: data.payload as RestaurantTable[] }));
-            } else if (data.recordType === 'customers' && Array.isArray(data.payload)) {
-              isRemoteRef.current = true;
-              setState((prev) => ({ ...prev, customers: data.payload as Customer[] }));
-            } else if (data.recordType === 'language_settings' && data.payload && typeof data.payload === 'object') {
-              const langPayload = data.payload as {
-                language?: string;
-                availableLanguages?: LanguageOption[];
-                customTranslations?: Record<string, Record<string, string>>;
-              };
-              isRemoteRef.current = true;
-              setState((prev) => {
-                const nextLangs =
-                  Array.isArray(langPayload.availableLanguages) && langPayload.availableLanguages.length > 0
-                    ? langPayload.availableLanguages
-                    : prev.settings.availableLanguages || DEFAULT_LANGUAGES;
-                const nextTrans =
-                  langPayload.customTranslations && typeof langPayload.customTranslations === 'object'
-                    ? langPayload.customTranslations
-                    : prev.settings.customTranslations || {};
-                const nextLang =
-                  typeof langPayload.language === 'string' && langPayload.language.trim()
-                    ? langPayload.language.trim()
-                    : prev.settings.language;
-                setRuntimeLanguageConfig(nextTrans, nextLangs);
-                return {
-                  ...prev,
-                  settings: {
-                    ...prev.settings,
-                    language: nextLang,
-                    availableLanguages: nextLangs,
-                    customTranslations: nextTrans,
-                  },
-                };
-              });
-            } else if (data.recordType === 'receipt_settings' && data.payload && typeof data.payload === 'object') {
-              const rPayload = data.payload as {
-                receiptConfig?: Partial<ReceiptConfig>;
-                restaurantName?: string;
-                location?: string;
-                phone?: string;
-                receiptHeader?: string;
-                receiptFooter?: string;
-                logoDataUrl?: string;
-              };
-              isRemoteRef.current = true;
-              setState((prev) => ({
+          if (change.type !== 'added' && change.type !== 'modified') return;
+          const docId = change.doc.id;
+          const data = change.doc.data() as {
+            recordType?: string;
+            payload?: unknown;
+            clientUpdatedAt?: number;
+            updatedAt?: unknown;
+          };
+          const remoteTs =
+            typeof data.clientUpdatedAt === 'number' && data.clientUpdatedAt > 0
+              ? data.clientUpdatedAt
+              : parseTimestampMs(data.updatedAt);
+
+          const shouldReplace = shouldApplyRemoteBundle(docId, remoteTs, syncMetaRef.current);
+          const markSyncedTs = () => {
+            if (remoteTs <= (syncMetaRef.current.bundleUpdatedAt[docId] || 0)) return;
+            syncMetaRef.current = {
+              bundleUpdatedAt: { ...syncMetaRef.current.bundleUpdatedAt, [docId]: remoteTs },
+              dirtyBundles: shouldReplace
+                ? syncMetaRef.current.dirtyBundles.filter((b) => b !== docId)
+                : syncMetaRef.current.dirtyBundles,
+            };
+            saveSyncMeta(syncMetaRef.current);
+          };
+
+          if (data.recordType === 'orders' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              orders: mergeByIdUpdatedAt(
+                prev.orders,
+                data.payload as Order[],
+                (o) => o.id,
+                (o) => o.updatedAt || o.createdAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'tables' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              tables: shouldReplace
+                ? (data.payload as RestaurantTable[])
+                : mergeByIdUpdatedAt(
+                    prev.tables,
+                    data.payload as RestaurantTable[],
+                    (t) => t.id,
+                    (t) => t.updatedAt
+                  ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'shifts' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              shifts: mergeByIdUpdatedAt(
+                prev.shifts,
+                data.payload as CashierShift[],
+                (s) => s.id,
+                (s) => s.closedAt || s.openedAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'expenses' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              expenses: mergeByIdUpdatedAt(
+                prev.expenses,
+                data.payload as ExpenseRecord[],
+                (e) => e.id,
+                (e) => e.date
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'purchases' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              purchases: mergeByIdUpdatedAt(
+                prev.purchases,
+                data.payload as PurchaseRecord[],
+                (p) => p.id,
+                (p) => p.createdAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'inventory' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              inventory: shouldReplace
+                ? (data.payload as InventoryItem[])
+                : mergeByIdUpdatedAt(
+                    prev.inventory,
+                    data.payload as InventoryItem[],
+                    (i) => i.id,
+                    (i) => i.updatedAt
+                  ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'suppliers' && Array.isArray(data.payload)) {
+            if (shouldReplace) {
+              applyRemoteState((prev) => ({ ...prev, suppliers: data.payload as Supplier[] }));
+              markSyncedTs();
+            }
+          } else if (data.recordType === 'reservations' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              reservations: mergeByIdUpdatedAt(
+                prev.reservations,
+                data.payload as Reservation[],
+                (r) => r.id,
+                (r) => r.createdAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'menu' && Array.isArray(data.payload)) {
+            if (shouldReplace) {
+              applyRemoteState((prev) => ({ ...prev, menu: data.payload as MenuItem[] }));
+              markSyncedTs();
+            }
+          } else if (data.recordType === 'categories' && Array.isArray(data.payload)) {
+            if (shouldReplace) {
+              applyRemoteState((prev) => ({ ...prev, categories: data.payload as MenuCategory[] }));
+              markSyncedTs();
+            }
+          } else if (data.recordType === 'staff' && Array.isArray(data.payload)) {
+            if (shouldReplace) {
+              applyRemoteState((prev) => ({
+                ...prev,
+                staff: mergeByIdUpdatedAt(
+                  prev.staff,
+                  data.payload as StaffMember[],
+                  (m) => m.id,
+                  (m) => m.lastActiveAt
+                ),
+              }));
+              markSyncedTs();
+            }
+          } else if (data.recordType === 'counters' && data.payload && typeof data.payload === 'object') {
+            const cPayload = data.payload as { orderSeq?: number; receiptSeq?: number; billSeq?: number };
+            applyRemoteState((prev) => ({
+              ...prev,
+              orderSeq: Math.max(prev.orderSeq, Number(cPayload.orderSeq) || 0),
+              receiptSeq: Math.max(prev.receiptSeq, Number(cPayload.receiptSeq) || 0),
+              billSeq: Math.max(prev.billSeq, Number(cPayload.billSeq) || 0),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'customers' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              customers: mergeCustomerRecords(prev.customers, data.payload as Customer[]),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'audit_logs' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              auditLogs: mergeByIdUpdatedAt(
+                prev.auditLogs,
+                data.payload as AuditLogEntry[],
+                (l) => l.id,
+                (l) => l.createdAt
+              )
+                .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
+                .slice(0, 250),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'language_settings' && data.payload && typeof data.payload === 'object') {
+            if (!shouldReplace) return;
+            const langPayload = data.payload as {
+              language?: string;
+              availableLanguages?: LanguageOption[];
+              customTranslations?: Record<string, Record<string, string>>;
+            };
+            applyRemoteState((prev) => {
+              const nextLangs =
+                Array.isArray(langPayload.availableLanguages) && langPayload.availableLanguages.length > 0
+                  ? langPayload.availableLanguages
+                  : prev.settings.availableLanguages || DEFAULT_LANGUAGES;
+              const nextTrans =
+                langPayload.customTranslations && typeof langPayload.customTranslations === 'object'
+                  ? langPayload.customTranslations
+                  : prev.settings.customTranslations || {};
+              const nextLang =
+                typeof langPayload.language === 'string' && langPayload.language.trim()
+                  ? langPayload.language.trim()
+                  : prev.settings.language;
+              setRuntimeLanguageConfig(nextTrans, nextLangs);
+              return {
                 ...prev,
                 settings: {
                   ...prev.settings,
-                  ...(typeof rPayload.restaurantName === 'string' ? { restaurantName: rPayload.restaurantName } : {}),
-                  ...(typeof rPayload.location === 'string' ? { location: rPayload.location } : {}),
-                  ...(typeof rPayload.phone === 'string' ? { phone: rPayload.phone } : {}),
-                  ...(typeof rPayload.receiptHeader === 'string' ? { receiptHeader: rPayload.receiptHeader } : {}),
-                  ...(typeof rPayload.receiptFooter === 'string' ? { receiptFooter: rPayload.receiptFooter } : {}),
-                  ...(typeof rPayload.logoDataUrl === 'string' ? { logoDataUrl: rPayload.logoDataUrl } : {}),
-                  receiptConfig: {
-                    ...getEffectiveReceiptConfig(prev.settings),
-                    ...(rPayload.receiptConfig || {}),
-                    fields: {
-                      ...getEffectiveReceiptConfig(prev.settings).fields,
-                      ...(rPayload.receiptConfig?.fields || {}),
-                    },
+                  language: nextLang,
+                  availableLanguages: nextLangs,
+                  customTranslations: nextTrans,
+                },
+              };
+            });
+            markSyncedTs();
+          } else if (data.recordType === 'receipt_settings' && data.payload && typeof data.payload === 'object') {
+            if (!shouldReplace) return;
+            const rPayload = data.payload as {
+              receiptConfig?: Partial<ReceiptConfig>;
+              restaurantName?: string;
+              location?: string;
+              phone?: string;
+              receiptHeader?: string;
+              receiptFooter?: string;
+              logoDataUrl?: string;
+            };
+            applyRemoteState((prev) => ({
+              ...prev,
+              settings: {
+                ...prev.settings,
+                ...(typeof rPayload.restaurantName === 'string' ? { restaurantName: rPayload.restaurantName } : {}),
+                ...(typeof rPayload.location === 'string' ? { location: rPayload.location } : {}),
+                ...(typeof rPayload.phone === 'string' ? { phone: rPayload.phone } : {}),
+                ...(typeof rPayload.receiptHeader === 'string' ? { receiptHeader: rPayload.receiptHeader } : {}),
+                ...(typeof rPayload.receiptFooter === 'string' ? { receiptFooter: rPayload.receiptFooter } : {}),
+                ...(typeof rPayload.logoDataUrl === 'string' ? { logoDataUrl: rPayload.logoDataUrl } : {}),
+                receiptConfig: {
+                  ...getEffectiveReceiptConfig(prev.settings),
+                  ...(rPayload.receiptConfig || {}),
+                  fields: {
+                    ...getEffectiveReceiptConfig(prev.settings).fields,
+                    ...(rPayload.receiptConfig?.fields || {}),
                   },
                 },
-              }));
-            } else if (data.recordType === 'issued_receipts' && Array.isArray(data.payload)) {
-              isRemoteRef.current = true;
-              setState((prev) => ({
+              },
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'issued_receipts' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              issuedReceipts: mergeByIdUpdatedAt(
+                prev.issuedReceipts,
+                data.payload as IssuedReceipt[],
+                (r) => r.id,
+                (r) => r.issuedAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'print_history' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              printHistory: mergeByIdUpdatedAt(
+                prev.printHistory,
+                data.payload as PrintHistoryEntry[],
+                (p) => p.id,
+                (p) => p.printedAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'table_sections' && Array.isArray(data.payload)) {
+            if (!shouldReplace) return;
+            const incoming = (data.payload as string[]).filter((s) => typeof s === 'string' && s.trim());
+            if (incoming.length > 0) {
+              applyRemoteState((prev) => ({
                 ...prev,
-                issuedReceipts: data.payload as IssuedReceipt[],
+                tableSections: Array.from(new Set(incoming)),
               }));
-            } else if (data.recordType === 'print_history' && Array.isArray(data.payload)) {
-              isRemoteRef.current = true;
-              setState((prev) => ({
-                ...prev,
-                printHistory: data.payload as PrintHistoryEntry[],
-              }));
-            } else if (data.recordType === 'table_sections' && Array.isArray(data.payload)) {
-              isRemoteRef.current = true;
-              const incoming = (data.payload as string[]).filter((s) => typeof s === 'string' && s.trim());
-              if (incoming.length > 0) {
-                setState((prev) => ({
-                  ...prev,
-                  tableSections: Array.from(new Set(incoming)),
-                }));
-              }
+              markSyncedTs();
             }
+          } else if (data.recordType === 'media_library' && Array.isArray(data.payload)) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              mediaAssets: mergeByIdUpdatedAt(
+                prev.mediaAssets,
+                data.payload as MediaAsset[],
+                (a) => a.id,
+                (a) => a.updatedAt
+              ),
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'app_builder' && data.payload && typeof data.payload === 'object') {
+            if (!shouldReplace) return;
+            const b = data.payload as {
+              appVersion?: string;
+              customModules?: CustomDashboardModule[];
+              navigationOverrides?: NavigationOverrides;
+              appVersions?: AppVersionSnapshot[];
+              businessRules?: BusinessRulesConfig;
+              deployments?: DeploymentRecord[];
+            };
+            applyRemoteState((prev) => {
+              const incomingVersion = typeof b.appVersion === 'string' && b.appVersion ? b.appVersion : prev.appVersion;
+              if (incomingVersion !== prev.appVersion && b.deployments?.[0]?.status === 'Published') {
+                setLiveUpdateBanner({
+                  version: incomingVersion,
+                  summary: b.deployments[0].summary,
+                  at: new Date().toISOString(),
+                });
+              }
+              return {
+                ...prev,
+                appVersion: incomingVersion,
+                businessRules: b.businessRules ? normalizeBusinessRules(b.businessRules) : prev.businessRules,
+                deployments: Array.isArray(b.deployments)
+                  ? mergeByIdUpdatedAt(prev.deployments, b.deployments, (d) => d.id, (d) => d.completedAt || d.startedAt).slice(0, 40)
+                  : prev.deployments,
+                customModules: Array.isArray(b.customModules) ? b.customModules : prev.customModules,
+                navigationOverrides:
+                  b.navigationOverrides && typeof b.navigationOverrides === 'object'
+                    ? b.navigationOverrides
+                    : prev.navigationOverrides,
+                appVersions: Array.isArray(b.appVersions)
+                  ? mergeByIdUpdatedAt(prev.appVersions, b.appVersions, (v) => v.id, (v) => v.createdAt).slice(0, 30)
+                  : prev.appVersions,
+              };
+            });
+            markSyncedTs();
           }
         });
       },
@@ -603,8 +1100,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
         if (remoteLogs.length > 0) {
-          isRemoteRef.current = true;
-          setState((prev) => {
+          applyRemoteState((prev) => {
             const byId = new Map<string, AuditLogEntry>();
             for (const item of [...remoteLogs, ...prev.auditLogs]) {
               if (!byId.has(item.id)) byId.set(item.id, item);
@@ -651,69 +1147,183 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     channelRef.current = ch;
     ch.onmessage = (evt: MessageEvent<{ type: string; state: PersistedPOSState }>) => {
       if (evt.data?.type === 'SYNC_STATE' && evt.data.state) {
-        isRemoteRef.current = true;
-        setState(evt.data.state);
+        applyRemoteState(evt.data.state);
       }
     };
     return () => {
       ch.close();
       channelRef.current = null;
     };
-  }, []);
+  }, [applyRemoteState]);
 
-  // Persist to localStorage & broadcast across open terminal tabs
+  // Keep active staff identity synced with live staff list (never auto-logout active user)
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Handle storage quota gracefully
-    }
-    if (isRemoteRef.current) {
-      isRemoteRef.current = false;
+    if (!currentStaff) return;
+    const live = state.staff.find((m) => m.id === currentStaff.id);
+    if (!live || !live.active || !live.permissions.canLogin) {
+      currentStaffRef.current = null;
+      setCurrentStaff(null);
+      if (!centralUnlockedRef.current && !viewPrintUnlockedRef.current) {
+        screenRef.current = 'login';
+        setScreen('login');
+        clearSession();
+      }
       return;
     }
-    channelRef.current?.postMessage({ type: 'SYNC_STATE', state });
-  }, [state]);
+    if (
+      live.name !== currentStaff.name ||
+      live.role !== currentStaff.role ||
+      live.initials !== currentStaff.initials ||
+      JSON.stringify(live.permissions) !== JSON.stringify(currentStaff.permissions)
+    ) {
+      const updated = { ...live, online: true };
+      currentStaffRef.current = updated;
+      setCurrentStaff(updated);
+      persistSessionNow({ staff: updated });
+    }
+  }, [currentStaff, persistSessionNow, state.staff]);
 
-  // Debounced cloud mirror of critical operational state when signed in
+  // Helper to flush any dirty local bundles to Firestore immediately
+  const flushDirtyBundlesToCloud = useCallback(async () => {
+    if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
+    const dirty = [...syncMetaRef.current.dirtyBundles];
+    if (dirty.length === 0) return;
+
+    const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+    const snapshot = stateRef.current;
+    const nowMs = Date.now();
+
+    const bundleMap: Record<string, { recordType: string; payload: unknown }> = {
+      orders_bundle: { recordType: 'orders', payload: fitArrayToFirestoreSize(snapshot.orders, 250) },
+      tables_bundle: { recordType: 'tables', payload: snapshot.tables },
+      shifts_bundle: { recordType: 'shifts', payload: fitArrayToFirestoreSize(snapshot.shifts, 120) },
+      expenses_bundle: { recordType: 'expenses', payload: fitArrayToFirestoreSize(snapshot.expenses, 200) },
+      purchases_bundle: { recordType: 'purchases', payload: fitArrayToFirestoreSize(snapshot.purchases, 200) },
+      inventory_bundle: { recordType: 'inventory', payload: fitArrayToFirestoreSize(snapshot.inventory, 250) },
+      suppliers_bundle: { recordType: 'suppliers', payload: snapshot.suppliers },
+      customers_bundle: { recordType: 'customers', payload: fitArrayToFirestoreSize(snapshot.customers, 200) },
+      reservations_bundle: { recordType: 'reservations', payload: fitArrayToFirestoreSize(snapshot.reservations, 150) },
+      menu_bundle: { recordType: 'menu', payload: fitArrayToFirestoreSize(snapshot.menu, 250) },
+      categories_bundle: { recordType: 'categories', payload: snapshot.categories },
+      staff_bundle: { recordType: 'staff', payload: snapshot.staff },
+      table_sections: { recordType: 'table_sections', payload: snapshot.tableSections },
+      issued_receipts: { recordType: 'issued_receipts', payload: fitArrayToFirestoreSize(snapshot.issuedReceipts, 150) },
+      print_history: { recordType: 'print_history', payload: fitArrayToFirestoreSize(snapshot.printHistory, 200) },
+      audit_logs_bundle: { recordType: 'audit_logs', payload: fitArrayToFirestoreSize(snapshot.auditLogs, 200) },
+      media_library: {
+        recordType: 'media_library',
+        payload: fitArrayToFirestoreSize(snapshot.mediaAssets, 150),
+      },
+      app_builder_bundle: {
+        recordType: 'app_builder',
+        payload: {
+          appVersion: snapshot.appVersion,
+          businessRules: normalizeBusinessRules(snapshot.businessRules),
+          deployments: fitArrayToFirestoreSize(snapshot.deployments, 25),
+          customModules: snapshot.customModules.slice(0, 40),
+          navigationOverrides: snapshot.navigationOverrides,
+          appVersions: fitArrayToFirestoreSize(snapshot.appVersions, 12),
+        },
+      },
+      counters_bundle: {
+        recordType: 'counters',
+        payload: {
+          orderSeq: snapshot.orderSeq,
+          receiptSeq: snapshot.receiptSeq,
+          billSeq: snapshot.billSeq,
+        },
+      },
+    };
+
+    const syncedKeys: string[] = [];
+    await Promise.all(
+      dirty.map(async (bundleKey) => {
+        const entry = bundleMap[bundleKey];
+        if (!entry) {
+          syncedKeys.push(bundleKey);
+          return;
+        }
+        const stamp = syncMetaRef.current.bundleUpdatedAt[bundleKey] || nowMs;
+        try {
+          await setDoc(
+            doc(db, 'tenants', tenantId, 'records', bundleKey),
+            {
+              ownerUid: cloudUser.uid,
+              recordType: entry.recordType,
+              payload: entry.payload,
+              clientUpdatedAt: stamp,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          if ((syncMetaRef.current.bundleUpdatedAt[bundleKey] || 0) <= stamp) {
+            syncedKeys.push(bundleKey);
+          }
+        } catch {
+          // Keep bundle dirty so it retries on reconnect/next sync
+        }
+      })
+    );
+
+    if (syncedKeys.length > 0) {
+      const done = new Set(syncedKeys);
+      syncMetaRef.current = {
+        ...syncMetaRef.current,
+        dirtyBundles: syncMetaRef.current.dirtyBundles.filter((k) => !done.has(k)),
+      };
+      saveSyncMeta(syncMetaRef.current);
+    }
+  }, [cloudSyncActive, cloudUser]);
+
+  // Flush dirty bundles whenever local state mutates (debounced 500ms) or when cloud sync turns on
   useEffect(() => {
     if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-    const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+    if (syncMetaRef.current.dirtyBundles.length === 0) return;
     const timer = setTimeout(() => {
-      setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'orders_bundle'),
-        {
-          ownerUid: cloudUser.uid,
-          recordType: 'orders',
-          payload: state.orders.slice(0, 100),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      ).catch(() => {});
-      setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'tables_bundle'),
-        {
-          ownerUid: cloudUser.uid,
-          recordType: 'tables',
-          payload: state.tables,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      ).catch(() => {});
-    }, 1500);
+      flushDirtyBundlesToCloud().catch(() => {});
+    }, 500);
     return () => clearTimeout(timer);
-  }, [cloudSyncActive, cloudUser, state.orders, state.tables]);
+  }, [cloudSyncActive, cloudUser, localSyncTick, flushDirtyBundlesToCloud]);
+
+  // Flush synchronously before unload/tab hide and push pending offline edits when back online
+  useEffect(() => {
+    const flushLocalAndCloud = () => {
+      safeStorageWrite(STORAGE_KEY, stateRef.current);
+      saveSyncMeta(syncMetaRef.current);
+      savePaymentKeys(processedPaymentKeys.current);
+      if (currentStaffRef.current || centralUnlockedRef.current || viewPrintUnlockedRef.current) {
+        persistSessionNow();
+      }
+      flushDirtyBundlesToCloud().catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushLocalAndCloud();
+    };
+    const onOnline = () => {
+      flushDirtyBundlesToCloud().catch(() => {});
+    };
+    window.addEventListener('beforeunload', flushLocalAndCloud);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('beforeunload', flushLocalAndCloud);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [flushDirtyBundlesToCloud, persistSessionNow]);
 
   const persistTablesImmediately = useCallback(
     (nextTables: RestaurantTable[], nextOrders?: Order[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
       const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const stamp = Date.now();
       setDoc(
         doc(db, 'tenants', tenantId, 'records', 'tables_bundle'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'tables',
           payload: nextTables,
+          clientUpdatedAt: stamp,
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -726,7 +1336,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           {
             ownerUid: cloudUser.uid,
             recordType: 'orders',
-            payload: nextOrders.slice(0, 100),
+            payload: fitArrayToFirestoreSize(nextOrders, 250),
+            clientUpdatedAt: stamp,
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -745,12 +1356,34 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         {
           ownerUid: cloudUser.uid,
           recordType: 'customers',
-          payload: nextCustomers,
+          payload: fitArrayToFirestoreSize(nextCustomers, 200),
+          clientUpdatedAt: Date.now(),
           updatedAt: serverTimestamp(),
         },
         { merge: true }
       ).catch((err) => {
         console.warn('Immediate customer sync failed:', err?.message);
+      });
+    },
+    [cloudSyncActive, cloudUser]
+  );
+
+  const persistShiftsImmediately = useCallback(
+    (nextShifts: CashierShift[]) => {
+      if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
+      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      setDoc(
+        doc(db, 'tenants', tenantId, 'records', 'shifts_bundle'),
+        {
+          ownerUid: cloudUser.uid,
+          recordType: 'shifts',
+          payload: fitArrayToFirestoreSize(nextShifts, 120),
+          clientUpdatedAt: Date.now(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch((err) => {
+        console.warn('Immediate shift sync failed:', err?.message);
       });
     },
     [cloudSyncActive, cloudUser]
@@ -774,6 +1407,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             receiptFooter: nextSettings.receiptFooter,
             logoDataUrl: nextSettings.logoDataUrl || '',
           },
+          clientUpdatedAt: Date.now(),
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -793,7 +1427,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         {
           ownerUid: cloudUser.uid,
           recordType: 'issued_receipts',
-          payload: nextReceipts.slice(0, 120),
+          payload: fitArrayToFirestoreSize(nextReceipts, 150),
+          clientUpdatedAt: Date.now(),
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -813,7 +1448,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         {
           ownerUid: cloudUser.uid,
           recordType: 'print_history',
-          payload: nextHistory.slice(0, 200),
+          payload: fitArrayToFirestoreSize(nextHistory, 200),
+          clientUpdatedAt: Date.now(),
           updatedAt: serverTimestamp(),
         },
         { merge: true }
@@ -905,9 +1541,14 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [state.shifts]
   );
 
-  const navigate = useCallback((next: ScreenId) => {
-    setScreen(next);
-  }, []);
+  const navigate = useCallback(
+    (next: ScreenId) => {
+      screenRef.current = next;
+      setScreen(next);
+      persistSessionNow({ screen: next });
+    },
+    [persistSessionNow]
+  );
 
   const loginStaff = useCallback(
     async (staffId: string, pin: string): Promise<ActionResult> => {
@@ -920,7 +1561,16 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: false, error: 'Incorrect PIN. Please try again.' };
       }
       const now = new Date().toISOString();
-      setCurrentStaff({ ...member, online: true, lastActiveAt: now });
+      const activeMember = { ...member, online: true, lastActiveAt: now };
+      const nextScreen: ScreenId =
+        member.role === 'kitchen' ? 'kitchen_kds' : member.role === 'barista' ? 'barista_kds' : 'welcome';
+      sessionMetaRef.current = {
+        sessionId: createSessionId(),
+        loggedInAt: now,
+      };
+      currentStaffRef.current = activeMember;
+      screenRef.current = nextScreen;
+      setCurrentStaff(activeMember);
       setState((prev) => ({
         ...prev,
         staff: prev.staff.map((s) =>
@@ -932,52 +1582,75 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : t
         ),
       }));
+      persistSessionNow({ staff: activeMember, screen: nextScreen });
       addLog('Staff Login', 'Auth', `${member.name} (${member.role}) unlocked terminal`, member);
-      if (member.role === 'kitchen') setScreen('kitchen_kds');
-      else if (member.role === 'barista') setScreen('barista_kds');
-      else setScreen('welcome');
+      setScreen(nextScreen);
       return { ok: true };
     },
-    [addLog]
+    [addLog, persistSessionNow, setState]
   );
 
   const logoutStaff = useCallback(() => {
-    if (currentStaff) {
-      addLog('Staff Logout', 'Auth', `${currentStaff.name} signed out`, currentStaff);
+    if (currentStaffRef.current) {
+      const leaving = currentStaffRef.current;
+      addLog('Staff Logout', 'Auth', `${leaving.name} signed out`, leaving);
       setState((prev) => ({
         ...prev,
         staff: prev.staff.map((s) =>
-          s.id === currentStaff.id ? { ...s, lastActiveAt: new Date().toISOString() } : s
+          s.id === leaving.id ? { ...s, lastActiveAt: new Date().toISOString() } : s
         ),
       }));
     }
+    sessionMetaRef.current = { sessionId: null, loggedInAt: null };
+    currentStaffRef.current = null;
+    selectedTableIdRef.current = null;
+    centralUnlockedRef.current = false;
+    viewPrintUnlockedRef.current = false;
+    screenRef.current = 'login';
+    clearSession();
+    clearDraftCart();
     setCurrentStaff(null);
-    setSelectedTableId(null);
-    setScreen('login');
-  }, [addLog, currentStaff]);
-
-  const unlockCentral = useCallback(async (pin: string) => {
-    const ok = await verifyPin(pin, stateRef.current.settings.centralPinHash);
-    if (ok) {
-      setCentralUnlocked(true);
-      addLog('Central Station Unlocked', 'Central', 'Management monitoring unlocked');
-    }
-    return ok;
-  }, [addLog]);
-
-  const unlockViewPrint = useCallback(async (pin: string) => {
-    const ok = await verifyPin(pin, stateRef.current.settings.viewPrintPinHash);
-    if (ok) {
-      setViewPrintUnlocked(true);
-      addLog('View & Print Terminal Unlocked', 'Terminal', 'Read-only order terminal accessed');
-    }
-    return ok;
-  }, [addLog]);
-
-  const lockSpecialTerminals = useCallback(() => {
+    setSelectedTableIdRaw(null);
     setCentralUnlocked(false);
     setViewPrintUnlocked(false);
-  }, []);
+    setScreen('login');
+  }, [addLog, setState]);
+
+  const unlockCentral = useCallback(
+    async (pin: string) => {
+      const ok = await verifyPin(pin, stateRef.current.settings.centralPinHash);
+      if (ok) {
+        centralUnlockedRef.current = true;
+        setCentralUnlocked(true);
+        persistSessionNow({ centralUnlocked: true, screen: 'central_station' });
+        addLog('Central Station Unlocked', 'Central', 'Management monitoring unlocked');
+      }
+      return ok;
+    },
+    [addLog, persistSessionNow]
+  );
+
+  const unlockViewPrint = useCallback(
+    async (pin: string) => {
+      const ok = await verifyPin(pin, stateRef.current.settings.viewPrintPinHash);
+      if (ok) {
+        viewPrintUnlockedRef.current = true;
+        setViewPrintUnlocked(true);
+        persistSessionNow({ viewPrintUnlocked: true, screen: 'view_print' });
+        addLog('View & Print Terminal Unlocked', 'Terminal', 'Read-only order terminal accessed');
+      }
+      return ok;
+    },
+    [addLog, persistSessionNow]
+  );
+
+  const lockSpecialTerminals = useCallback(() => {
+    centralUnlockedRef.current = false;
+    viewPrintUnlockedRef.current = false;
+    setCentralUnlocked(false);
+    setViewPrintUnlocked(false);
+    persistSessionNow({ centralUnlocked: false, viewPrintUnlocked: false });
+  }, [persistSessionNow]);
 
   const persistLanguageImmediately = useCallback(
     (nextSettings: RestaurantSettings) => {
@@ -1224,16 +1897,44 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               )
           );
           const nextReceipts = [snapshot, ...filteredPrev].slice(0, 200);
+          // Backfill invoice/receipt number onto any matching customer credit charge entries
+          let customersChanged = false;
+          const nextCustomers = prev.customers.map((c) => {
+            let entryChanged = false;
+            const nextHistory = c.history.map((h) => {
+              if (
+                h.type === 'charge' &&
+                h.orderId &&
+                orderIdSet.has(h.orderId) &&
+                (!h.receiptNumber || !h.invoiceNumber)
+              ) {
+                entryChanged = true;
+                return {
+                  ...h,
+                  receiptNumber,
+                  invoiceNumber: receiptNumber,
+                };
+              }
+              return h;
+            });
+            if (!entryChanged) return c;
+            customersChanged = true;
+            return { ...c, history: nextHistory, updatedAt: new Date().toISOString() };
+          });
           const nextStateSnapshot: PersistedPOSState = {
             ...prev,
             orders: nextOrders,
             issuedReceipts: nextReceipts,
+            customers: customersChanged ? nextCustomers : prev.customers,
             receiptSeq: primary?.receiptNumber ? nextReceiptSeq : nextReceiptSeq + 1,
           };
           stateRef.current = nextStateSnapshot;
           setState(nextStateSnapshot);
           persistIssuedReceiptsImmediately(nextReceipts);
           persistTablesImmediately(prev.tables, nextOrders);
+          if (customersChanged) {
+            persistCustomersImmediately(nextCustomers);
+          }
           addLog(
             'Issued Receipt',
             'Receipts',
@@ -1248,7 +1949,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return snapshot;
     },
-    [addLog, currentStaff, persistIssuedReceiptsImmediately, persistTablesImmediately]
+    [addLog, currentStaff, persistCustomersImmediately, persistIssuedReceiptsImmediately, persistTablesImmediately]
   );
 
   const updateSpecialPin = useCallback(
@@ -1750,9 +2451,27 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const hasBakery = input.items.some((i) => i.station === 'bakery');
 
       const subtotal = input.items.reduce((sum, i) => sum + i.unitPrice * i.qty, 0);
-      const tax = Number(((subtotal * stateRef.current.settings.taxRate) / 100).toFixed(2));
-      const discount = Math.max(0, Math.min(subtotal, input.discount || 0));
-      const total = Number(Math.max(0, subtotal + tax - discount).toFixed(2));
+      const discCheck = validateDiscountAgainstRules(
+        input.discount || 0,
+        subtotal,
+        currentStaff.role,
+        stateRef.current.businessRules
+      );
+      if (!discCheck.allowed) {
+        return { ok: false, error: discCheck.reason || 'Discount exceeds live policy limit.' };
+      }
+      const computed = calculateOrderTotals(
+        {
+          subtotal,
+          taxRate: stateRef.current.settings.taxRate,
+          discount: discCheck.appliedAmount,
+          orderType: input.orderType,
+        },
+        stateRef.current.businessRules
+      );
+      const tax = computed.tax;
+      const discount = computed.discount;
+      const total = computed.total;
       const now = new Date().toISOString();
       const seq = stateRef.current.orderSeq;
 
@@ -1878,8 +2597,16 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const hasB = items.some((i) => i.station === 'barista');
       const hasBk = items.some((i) => i.station === 'bakery');
       const subtotal = items.reduce((s, i) => s + i.unitPrice * i.qty, 0);
-      const tax = Number(((subtotal * stateRef.current.settings.taxRate) / 100).toFixed(2));
-      const total = Number(Math.max(0, subtotal + tax).toFixed(2));
+      const extraTotals = calculateOrderTotals(
+        {
+          subtotal,
+          taxRate: stateRef.current.settings.taxRate,
+          orderType: rootOrder.orderType,
+        },
+        stateRef.current.businessRules
+      );
+      const tax = extraTotals.tax;
+      const total = extraTotals.total;
       const now = new Date().toISOString();
 
       const extraOrder: Order = {
@@ -2179,20 +2906,43 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const ord = stateRef.current.orders.find((o) => o.id === input.orderId);
       if (!ord) return { ok: false, error: 'Order not found.' };
       if (ord.status === 'paid') return { ok: false, error: 'Order is already paid.' };
+      const liveRules = normalizeBusinessRules(stateRef.current.businessRules);
       const activeShift = stateRef.current.shifts.find((s) => s.status === 'open');
-      if (!activeShift) return { ok: false, error: 'Please open a cashier shift first.' };
+      if (liveRules.cashierRequireShiftOpen && !activeShift) {
+        return { ok: false, error: 'Please open a cashier shift first.' };
+      }
 
       if ((input.discount ?? 0) > 0 && !currentStaff.permissions.canApplyDiscounts) {
         return { ok: false, error: 'Discount permission required.' };
       }
 
-      const appliedDiscount = Math.max(0, input.discount ?? ord.discount);
-      const appliedService = Math.max(0, input.serviceCharge ?? ord.serviceCharge ?? 0);
-      const appliedDelivery = Math.max(0, input.deliveryFee ?? ord.deliveryFee ?? 0);
-      const appliedTip = Math.max(0, input.tip ?? ord.tip ?? 0);
-      const finalTotal = Number(
-        Math.max(0, ord.subtotal + ord.tax + appliedService + appliedDelivery + appliedTip - appliedDiscount).toFixed(2)
+      const discCheck = validateDiscountAgainstRules(
+        input.discount ?? ord.discount,
+        ord.subtotal,
+        currentStaff.role,
+        liveRules
       );
+      if (!discCheck.allowed) {
+        return { ok: false, error: discCheck.reason || 'Discount exceeds live policy limit.' };
+      }
+
+      const computedPay = calculateOrderTotals(
+        {
+          subtotal: ord.subtotal,
+          taxRate: stateRef.current.settings.taxRate,
+          discount: discCheck.appliedAmount,
+          orderType: ord.orderType,
+          serviceChargeOverride: input.serviceCharge,
+          deliveryFeeOverride: input.deliveryFee,
+          tip: input.tip ?? ord.tip ?? 0,
+        },
+        liveRules
+      );
+      const appliedDiscount = computedPay.discount;
+      const appliedService = computedPay.serviceCharge;
+      const appliedDelivery = computedPay.deliveryFee;
+      const appliedTip = computedPay.tip;
+      const finalTotal = computedPay.total;
       const newPaidAmount = Number((ord.paidAmount + input.amount).toFixed(2));
       const fullyPaid = newPaidAmount >= finalTotal - 0.01;
       const now = new Date().toISOString();
@@ -2205,11 +2955,15 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : input.method === 'split'
           ? (input.splitPayments || []).filter((p) => p.method === 'credit').reduce((s, p) => s + p.amount, 0)
           : 0;
+      if (creditPortion > 0 && !liveRules.creditPaymentsEnabled) {
+        return { ok: false, error: 'Customer credit checkout is currently disabled by live policy.' };
+      }
       if (creditPortion > 0 && !customerId) {
         return { ok: false, error: 'Select a customer account for credit payments.' };
       }
 
       processedPaymentKeys.current.add(input.idempotencyKey);
+      savePaymentKeys(processedPaymentKeys.current);
 
       const methodSums = {
         cash: 0,
@@ -2249,7 +3003,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         kitchenStatus: fullyPaid && ord.kitchenStatus !== 'none' ? 'completed' : ord.kitchenStatus,
         baristaStatus: fullyPaid && ord.baristaStatus !== 'none' ? 'completed' : ord.baristaStatus,
         bakeryStatus: fullyPaid && ord.bakeryStatus !== 'none' ? 'completed' : ord.bakeryStatus,
-        shiftId: activeShift.id,
+        shiftId: activeShift?.id ?? ord.shiftId,
         updatedAt: now,
         inventoryDeducted: fullyPaid ? true : ord.inventoryDeducted,
       };
@@ -2269,7 +3023,12 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           nextInventory = prev.inventory.map((inv) => {
             const d = deductions.get(inv.id);
             if (!d) return inv;
-            return { ...inv, quantity: Math.max(0, Number((inv.quantity - d).toFixed(2))), updatedAt: now };
+            const nextQty = Number((inv.quantity - d).toFixed(2));
+            return {
+              ...inv,
+              quantity: liveRules.allowNegativeStock ? nextQty : Math.max(0, nextQty),
+              updatedAt: now,
+            };
           });
         }
       }
@@ -2285,7 +3044,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             )
           : [];
       const nextTables =
-        fullyPaid && ord.tableId
+        fullyPaid && ord.tableId && liveRules.autoClosePaidTables
           ? prev.tables.map((t) => {
               if (t.id !== ord.tableId) return t;
               if (remainingUnpaidForTable.length > 0) {
@@ -2311,36 +3070,64 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : prev.tables;
 
       const customerUpdated = Boolean(customerId && (creditPortion > 0 || input.amount > 0));
+      let creditAuditDetail = '';
       const nextCustomers = customerUpdated
-        ? prev.customers.map((c) =>
-            c.id === customerId
-              ? {
-                  ...c,
-                  balance:
-                    creditPortion > 0
-                      ? Number((c.balance + creditPortion).toFixed(2))
-                      : c.balance,
-                  totalSpent: Number((c.totalSpent + input.amount).toFixed(2)),
-                  history:
-                    creditPortion > 0
-                      ? [
-                          {
-                            id: `ch-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                            type: 'charge' as const,
-                            amount: creditPortion,
-                            note: `Order ${ord.orderNumber}`,
-                            createdAt: now,
-                          },
-                          ...c.history,
-                        ]
-                      : c.history,
-                }
-              : c
-          )
+        ? prev.customers.map((c) => {
+            if (c.id !== customerId) return c;
+            const balanceBefore = Math.max(0, roundMoney(c.balance));
+            const balanceAfter =
+              creditPortion > 0 ? roundMoney(balanceBefore + creditPortion) : balanceBefore;
+            const chargeEntry: CustomerCreditEntry | null =
+              creditPortion > 0
+                ? {
+                    id: `ch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    type: 'charge',
+                    amount: roundMoney(creditPortion),
+                    note: `Order ${ord.orderNumber}${ord.tableNumber ? ` · ${ord.tableNumber}` : ''}`,
+                    createdAt: now,
+                    orderId: ord.id,
+                    orderNumber: ord.orderNumber,
+                    invoiceNumber: ord.receiptNumber || ord.orderNumber,
+                    receiptNumber: ord.receiptNumber,
+                    tableNumber: ord.tableNumber,
+                    orderType: ord.orderType,
+                    items: ord.items.map((it) => ({
+                      menuItemId: it.menuItemId,
+                      name: it.variantName ? `${it.name} (${it.variantName})` : it.name,
+                      qty: it.qty,
+                      unitPrice: roundMoney(it.unitPrice),
+                      total: roundMoney(it.unitPrice * it.qty),
+                      station: it.station,
+                      variantName: it.variantName,
+                      modifiers: it.modifiers,
+                    })),
+                    orderTotal: finalTotal,
+                    waiterId: ord.waiterId,
+                    waiterName: ord.waiterName,
+                    cashierId: currentStaff.id,
+                    cashierName: currentStaff.name,
+                    balanceBefore,
+                    balanceAfter,
+                    shiftId: activeShift?.id ?? ord.shiftId,
+                    idempotencyKey: `cr-${input.idempotencyKey}`,
+                  }
+                : null;
+            if (chargeEntry) {
+              creditAuditDetail = ` · Credit charged to ${c.name}: $${creditPortion.toFixed(2)} (Waiter: ${ord.waiterName}, New Bal: $${balanceAfter.toFixed(2)})`;
+            }
+            return {
+              ...c,
+              balance: balanceAfter,
+              totalSpent: roundMoney(c.totalSpent + input.amount),
+              history: chargeEntry ? [chargeEntry, ...c.history] : c.history,
+              updatedAt: now,
+            };
+          })
         : prev.customers;
 
-      const nextShifts = prev.shifts.map((s) =>
-        s.id === activeShift.id
+      const nextShifts = activeShift
+        ? prev.shifts.map((s) =>
+            s.id === activeShift.id
           ? {
               ...s,
               totalSales: Number((s.totalSales + input.amount).toFixed(2)),
@@ -2355,7 +3142,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               orderCount: fullyPaid ? s.orderCount + 1 : s.orderCount,
             }
           : s
-      );
+          )
+        : prev.shifts;
 
       const nextStateSnapshot = {
         ...prev,
@@ -2369,6 +3157,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setState(nextStateSnapshot);
 
       persistTablesImmediately(nextTables, nextOrders);
+      persistShiftsImmediately(nextShifts);
       if (customerUpdated) {
         persistCustomersImmediately(nextCustomers);
       }
@@ -2376,7 +3165,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       addLog(
         fullyPaid ? 'Processed Payment' : 'Partial Payment',
         'Cashier',
-        `${ord.orderNumber} · $${input.amount.toFixed(2)} via ${input.method.toUpperCase()}`
+        `${ord.orderNumber} · $${input.amount.toFixed(2)} via ${input.method.toUpperCase()}${creditAuditDetail}`
       );
       showToast(
         fullyPaid
@@ -2555,23 +3344,124 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const recordCustomerPayment = useCallback(
-    (customerId: string, amount: number, note: string) => {
+    (
+      customerId: string,
+      amount: number,
+      note: string,
+      options?: { method?: CreditPaymentMethod; idempotencyKey?: string }
+    ): ActionResult => {
+      if (!canCollectCreditPayments(currentStaff)) {
+        return { ok: false, error: 'You do not have permission to collect credit payments.' };
+      }
+      const cleanAmount = roundMoney(amount);
+      if (cleanAmount <= 0) {
+        return { ok: false, error: 'Enter a valid payment amount greater than zero.' };
+      }
+      const target = stateRef.current.customers.find((c) => c.id === customerId);
+      if (!target) {
+        return { ok: false, error: 'Customer account not found.' };
+      }
+      const currentBalance = Math.max(0, roundMoney(target.balance));
+      if (currentBalance <= 0) {
+        return { ok: false, error: `${target.name} has no outstanding credit balance.` };
+      }
+      if (cleanAmount > roundMoney(currentBalance + 0.01)) {
+        return {
+          ok: false,
+          error: `Amount ($${cleanAmount.toFixed(2)}) exceeds remaining balance ($${currentBalance.toFixed(2)}).`,
+        };
+      }
+      const idemKey =
+        options?.idempotencyKey || `cpay-${customerId}-${cleanAmount.toFixed(2)}-${Date.now()}`;
+      if (
+        processedPaymentKeys.current.has(idemKey) ||
+        target.history.some((h) => h.idempotencyKey && h.idempotencyKey === idemKey)
+      ) {
+        return { ok: false, error: 'Duplicate credit payment prevented.' };
+      }
+
+      processedPaymentKeys.current.add(idemKey);
+      savePaymentKeys(processedPaymentKeys.current);
+
+      const method: CreditPaymentMethod = options?.method || 'cash';
       const now = new Date().toISOString();
+      const applied = Math.min(cleanAmount, currentBalance);
+      const balanceAfter = Math.max(0, roundMoney(currentBalance - applied));
+      const activeShift = stateRef.current.shifts.find((s) => s.status === 'open') || null;
+      const cashierName = currentStaff?.name || 'Staff';
+      const cashierId = currentStaff?.id;
+
+      const entry: CustomerCreditEntry = {
+        id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: 'payment',
+        amount: roundMoney(applied),
+        note: (note || '').trim() || `Credit settlement (${method.toUpperCase()})`,
+        createdAt: now,
+        paymentMethod: method,
+        cashierId,
+        cashierName,
+        balanceBefore: currentBalance,
+        balanceAfter,
+        shiftId: activeShift?.id || null,
+        idempotencyKey: idemKey,
+      };
+
       const nextCustomers = stateRef.current.customers.map((c) =>
         c.id === customerId
           ? {
               ...c,
-              balance: Math.max(0, Number((c.balance - amount).toFixed(2))),
-              history: [{ id: `pay-${Date.now()}`, type: 'payment' as const, amount, note, createdAt: now }, ...c.history],
+              balance: balanceAfter,
+              history: [entry, ...c.history],
+              updatedAt: now,
             }
           : c
       );
-      setState((prev) => ({ ...prev, customers: nextCustomers }));
+
+      const nextShifts = activeShift
+        ? stateRef.current.shifts.map((s) => {
+            if (s.id !== activeShift.id) return s;
+            return {
+              ...s,
+              cashCollections:
+                method === 'cash' ? roundMoney(s.cashCollections + applied) : s.cashCollections,
+              cardCollections:
+                method === 'card' ? roundMoney(s.cardCollections + applied) : s.cardCollections,
+              zaadCollections:
+                method === 'zaad' ? roundMoney(s.zaadCollections + applied) : s.zaadCollections,
+              edahabCollections:
+                method === 'edahab' ? roundMoney(s.edahabCollections + applied) : s.edahabCollections,
+              mobileCollections:
+                method === 'mobile' ? roundMoney(s.mobileCollections + applied) : s.mobileCollections,
+              expectedCash:
+                method === 'cash' ? roundMoney(s.expectedCash + applied) : s.expectedCash,
+            };
+          })
+        : stateRef.current.shifts;
+
+      const nextStateSnapshot = {
+        ...stateRef.current,
+        customers: nextCustomers,
+        shifts: nextShifts,
+      };
+      stateRef.current = nextStateSnapshot;
+      setState(nextStateSnapshot);
       persistCustomersImmediately(nextCustomers);
-      addLog('Customer Payment', 'Customers', `Collected $${amount.toFixed(2)} · ${note}`);
-      showToast(`Payment $${amount.toFixed(2)} applied to customer account`, 'success');
+      if (activeShift) {
+        persistShiftsImmediately(nextShifts);
+      }
+
+      addLog(
+        'Collected Credit Payment',
+        'Credit Reports',
+        `${target.name} · $${applied.toFixed(2)} via ${method.toUpperCase()} · Cashier: ${cashierName} · Remaining: $${balanceAfter.toFixed(2)}${entry.note ? ` · ${entry.note}` : ''}`
+      );
+      showToast(
+        `Credit payment $${applied.toFixed(2)} (${method.toUpperCase()}) recorded for ${target.name}`,
+        'success'
+      );
+      return { ok: true };
     },
-    [addLog, persistCustomersImmediately, showToast]
+    [addLog, currentStaff, persistCustomersImmediately, persistShiftsImmediately, showToast]
   );
 
   const upsertReservation = useCallback(
@@ -2679,6 +3569,745 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showToast('Exported CSV report (Excel compatible)', 'success');
   }, [showToast]);
 
+  // ---------- Media Manager (Unlimited App Limit + Chunked Cloud Sync) ----------
+
+  const upsertMediaAsset = useCallback(
+    async (
+      asset: MediaAsset,
+      fullDataUrl: string,
+      onProgress?: (pct: number) => void
+    ): Promise<ActionResult> => {
+      try {
+        onProgress?.(10);
+        await saveMediaDataLocal(asset.id, fullDataUrl);
+
+        const chunks = chunkString(fullDataUrl);
+        let finalChunkCount = chunks.length;
+
+        if (cloudSyncActive && cloudUser && cloudUser.emailVerified && chunks.length > 0) {
+          const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+          for (let i = 0; i < chunks.length; i += 1) {
+            const chunkDocId = `media_chunk_${asset.id}_${i}`.slice(0, 128);
+            await setDoc(
+              doc(db, 'tenants', tenantId, 'records', chunkDocId),
+              {
+                ownerUid: cloudUser.uid,
+                recordType: 'media_chunk',
+                assetId: asset.id,
+                chunkIndex: i,
+                totalChunks: chunks.length,
+                data: chunks[i],
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+            onProgress?.(Math.min(95, Math.round(15 + ((i + 1) / chunks.length) * 80)));
+          }
+        } else {
+          onProgress?.(90);
+        }
+
+        const storedAsset: MediaAsset = {
+          ...asset,
+          chunkCount: finalChunkCount,
+          updatedAt: new Date().toISOString(),
+        };
+
+        setState((prev) => {
+          const exists = prev.mediaAssets.some((m) => m.id === storedAsset.id);
+          const nextAssets = exists
+            ? prev.mediaAssets.map((m) => (m.id === storedAsset.id ? storedAsset : m))
+            : [storedAsset, ...prev.mediaAssets];
+          return { ...prev, mediaAssets: nextAssets };
+        });
+
+        addLog('Uploaded Media Asset', 'Media Manager', `${storedAsset.name} (${storedAsset.category}, ${finalChunkCount} chunk${finalChunkCount === 1 ? '' : 's'})`.slice(0, 480));
+        onProgress?.(100);
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to save media asset.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [addLog, cloudSyncActive, cloudUser, setState, showToast]
+  );
+
+  const deleteMediaAsset = useCallback(
+    async (assetId: string): Promise<ActionResult> => {
+      const target = stateRef.current.mediaAssets.find((a) => a.id === assetId);
+      if (!target) return { ok: false, error: 'Media asset not found.' };
+      try {
+        await deleteMediaDataLocal(assetId);
+        if (cloudSyncActive && cloudUser && cloudUser.emailVerified && target.chunkCount > 0) {
+          const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+          await Promise.all(
+            Array.from({ length: target.chunkCount }).map((_, i) =>
+              deleteDoc(doc(db, 'tenants', tenantId, 'records', `media_chunk_${assetId}_${i}`.slice(0, 128))).catch(() => {})
+            )
+          );
+        }
+        setState((prev) => ({
+          ...prev,
+          mediaAssets: prev.mediaAssets.filter((a) => a.id !== assetId),
+        }));
+        addLog('Deleted Media Asset', 'Media Manager', `Removed ${target.name}`.slice(0, 480));
+        showToast(`Deleted "${target.name}"`, 'success');
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not delete media asset.';
+        return { ok: false, error: msg };
+      }
+    },
+    [addLog, cloudSyncActive, cloudUser, setState, showToast]
+  );
+
+  const resolveMediaAssetUrl = useCallback(
+    async (assetId: string): Promise<string | null> => {
+      const local = await getMediaDataLocal(assetId);
+      if (local) return local;
+      const asset = stateRef.current.mediaAssets.find((a) => a.id === assetId);
+      if (!asset) return null;
+
+      if (cloudSyncActive && cloudUser && cloudUser.emailVerified && asset.chunkCount > 0) {
+        try {
+          const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+          const fetched: Array<{ index: number; data: string }> = [];
+          for (let i = 0; i < asset.chunkCount; i += 1) {
+            const snap = await getDoc(
+              doc(db, 'tenants', tenantId, 'records', `media_chunk_${assetId}_${i}`.slice(0, 128))
+            );
+            if (!snap.exists()) break;
+            const d = snap.data() as { chunkIndex?: number; data?: string };
+            if (typeof d.data === 'string') {
+              fetched.push({ index: typeof d.chunkIndex === 'number' ? d.chunkIndex : i, data: d.data });
+            }
+          }
+          if (fetched.length === asset.chunkCount) {
+            const full = reassembleChunks(fetched);
+            await saveMediaDataLocal(assetId, full);
+            return full;
+          }
+        } catch {
+          // fallback to thumbnail
+        }
+      }
+      return asset.thumbnailUrl || null;
+    },
+    [cloudSyncActive, cloudUser]
+  );
+
+  const applyLogoFromMedia = useCallback(
+    (asset: MediaAsset): ActionResult => {
+      updateSettings({ logoDataUrl: asset.thumbnailUrl });
+      addLog('Updated Restaurant Logo', 'Media Manager', `Set logo from "${asset.name}"`.slice(0, 480));
+      showToast('Restaurant logo updated across all terminals & receipts', 'success');
+      return { ok: true };
+    },
+    [addLog, showToast, updateSettings]
+  );
+
+  const assignMediaToMenuItem = useCallback(
+    (asset: MediaAsset, menuItemId: string): ActionResult => {
+      const target = stateRef.current.menu.find((m) => m.id === menuItemId);
+      if (!target) return { ok: false, error: 'Menu item not found.' };
+      setState((prev) => ({
+        ...prev,
+        menu: prev.menu.map((m) => (m.id === menuItemId ? { ...m, imageUrl: asset.thumbnailUrl } : m)),
+      }));
+      addLog('Assigned Menu Image', 'Media Manager', `"${asset.name}" -> "${target.name}"`.slice(0, 480));
+      showToast(`Image assigned to ${target.name}`, 'success');
+      return { ok: true };
+    },
+    [addLog, setState, showToast]
+  );
+
+  const assignMediaToCategory = useCallback(
+    (asset: MediaAsset, categoryId: string): ActionResult => {
+      const target = stateRef.current.categories.find((c) => c.id === categoryId);
+      if (!target) return { ok: false, error: 'Category not found.' };
+      setState((prev) => ({
+        ...prev,
+        categories: prev.categories.map((c) => (c.id === categoryId ? { ...c, imageUrl: asset.thumbnailUrl } : c)),
+      }));
+      addLog('Assigned Category Image', 'Media Manager', `"${asset.name}" -> "${target.name}"`.slice(0, 480));
+      showToast(`Image assigned to ${target.name}`, 'success');
+      return { ok: true };
+    },
+    [addLog, setState, showToast]
+  );
+
+  // ---------- AI App Builder & System Update Center ----------
+
+  const addAIHistoryMessage = useCallback(
+    (message: AIBuilderMessage) => {
+      setState((prev) => ({
+        ...prev,
+        aiHistory: [...prev.aiHistory, message].slice(-80),
+      }));
+    },
+    [setState]
+  );
+
+  // Real-time Server-Sent Events subscription so ALL connected terminals receive live updates automatically
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/live-update/events');
+      es.addEventListener('connected', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as {
+            connectedTerminals?: number;
+            latestRelease?: { version: string; summary: string; businessRules?: BusinessRulesConfig };
+          };
+          if (typeof payload.connectedTerminals === 'number') {
+            setConnectedTerminalsCount(Math.max(1, payload.connectedTerminals));
+          }
+          if (payload.latestRelease?.version && payload.latestRelease.version !== stateRef.current.appVersion && payload.latestRelease.version !== DEFAULT_APP_VERSION) {
+            applyRemoteState((prev) => ({
+              ...prev,
+              appVersion: payload.latestRelease!.version,
+              businessRules: payload.latestRelease!.businessRules
+                ? normalizeBusinessRules(payload.latestRelease!.businessRules)
+                : prev.businessRules,
+            }));
+          }
+        } catch {
+          // ignore malformed SSE packet
+        }
+      });
+      es.addEventListener('terminals_count', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as { connectedTerminals?: number };
+          if (typeof payload.connectedTerminals === 'number') {
+            setConnectedTerminalsCount(Math.max(1, payload.connectedTerminals));
+          }
+        } catch {
+          // ignore
+        }
+      });
+      es.addEventListener('deployment_status', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as { deployment?: DeploymentRecord };
+          if (!payload.deployment) return;
+          const dep = payload.deployment;
+          applyRemoteState((prev) => ({
+            ...prev,
+            deployments: [dep, ...prev.deployments.filter((d) => d.id !== dep.id)].slice(0, 40),
+          }));
+        } catch {
+          // ignore
+        }
+      });
+      es.addEventListener('release_published', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as {
+            release?: { version: string; summary: string; publishedAt: string; businessRules?: BusinessRulesConfig };
+            deployment?: DeploymentRecord;
+            connectedTerminals?: number;
+          };
+          if (typeof payload.connectedTerminals === 'number') {
+            setConnectedTerminalsCount(Math.max(1, payload.connectedTerminals));
+          }
+          if (payload.release) {
+            const rel = payload.release;
+            applyRemoteState((prev) => ({
+              ...prev,
+              appVersion: rel.version,
+              businessRules: rel.businessRules ? normalizeBusinessRules(rel.businessRules) : prev.businessRules,
+              deployments: payload.deployment
+                ? [payload.deployment, ...prev.deployments.filter((d) => d.id !== payload.deployment!.id)].slice(0, 40)
+                : prev.deployments,
+            }));
+            setLiveUpdateBanner({
+              version: rel.version,
+              summary: rel.summary,
+              at: rel.publishedAt || new Date().toISOString(),
+            });
+          }
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      // SSE unsupported or offline
+    }
+    return () => {
+      es?.close();
+    };
+  }, [applyRemoteState]);
+
+  const applyAIProposal = useCallback(
+    (
+      proposal: AIBuilderProposal,
+      options?: { messageId?: string; financialAuthorized?: boolean }
+    ): ActionResult => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        return { ok: false, error: 'Only an authorized Admin can approve AI Builder changes.' };
+      }
+      const actor = currentStaffRef.current.name;
+      const cur = stateRef.current;
+      const result = applyProposalChanges(
+        {
+          settings: cur.settings,
+          categories: cur.categories,
+          menu: cur.menu,
+          staff: cur.staff,
+          customModules: cur.customModules,
+          navigationOverrides: cur.navigationOverrides,
+          businessRules: cur.businessRules,
+          appVersion: cur.appVersion,
+          appVersions: cur.appVersions,
+        },
+        proposal,
+        actor,
+        { isAdmin: true, financialAuthorized: Boolean(options?.financialAuthorized) }
+      );
+      if (!result.ok || !result.backupSnapshot) {
+        return { ok: false, error: result.error || 'Could not apply AI proposal.' };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: result.nextSettings || prev.settings,
+        categories: result.nextCategories || prev.categories,
+        menu: result.nextMenu || prev.menu,
+        staff: result.nextStaff || prev.staff,
+        customModules: result.nextCustomModules || prev.customModules,
+        navigationOverrides: result.nextNavigationOverrides || prev.navigationOverrides,
+        businessRules: result.nextBusinessRules || prev.businessRules,
+        appVersion: result.nextVersion || prev.appVersion,
+        appVersions: [result.backupSnapshot!, ...prev.appVersions].slice(0, 30),
+        aiHistory: prev.aiHistory.map((msg) =>
+          msg.proposal && (msg.proposal.id === proposal.id || msg.id === options?.messageId)
+            ? {
+                ...msg,
+                proposal: {
+                  ...msg.proposal,
+                  status: 'approved',
+                  appliedAt: new Date().toISOString(),
+                  approvedBy: actor,
+                },
+              }
+            : msg
+        ),
+      }));
+
+      addLog('AI Builder Update Applied', 'AI Builder', result.auditSummary || `v${proposal.newVersionTag}`);
+      showToast(`Applied update v${result.nextVersion} with automatic backup`, 'success');
+      return { ok: true };
+    },
+    [addLog, setState, showToast]
+  );
+
+  const deployAIProposalLive = useCallback(
+    async (
+      proposal: AIBuilderProposal,
+      options?: {
+        messageId?: string;
+        financialAuthorized?: boolean;
+        onStatusChange?: (deployment: DeploymentRecord) => void;
+      }
+    ): Promise<{ ok: boolean; error?: string; deployment?: DeploymentRecord }> => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        return { ok: false, error: 'Only an authorized Admin can deploy live updates.' };
+      }
+      const actor = currentStaffRef.current.name;
+      const cur = stateRef.current;
+
+      // Aggregate candidate rule patch & setting assertions for server-side automated test gate
+      const candidateRulesPatch: Record<string, unknown> = {};
+      let candidateTaxRate: number | undefined;
+      let candidateDelayedOrderMinutes: number | undefined;
+      const hiddenScreens: string[] = [];
+
+      for (const chg of proposal.changes) {
+        const p = chg.payload || {};
+        if (chg.kind === 'business_rule') {
+          Object.assign(candidateRulesPatch, p);
+          if (typeof p.taxRate === 'number') candidateTaxRate = p.taxRate;
+        }
+        if (chg.kind === 'setting') {
+          if (typeof p.taxRate === 'number') candidateTaxRate = p.taxRate;
+          if (typeof p.delayedOrderMinutes === 'number') candidateDelayedOrderMinutes = p.delayedOrderMinutes;
+        }
+        if (chg.kind === 'navigation' && p.hidden === true && typeof p.screenId === 'string') {
+          hiddenScreens.push(p.screenId);
+        }
+      }
+
+      // First run local pre-flight check to build backup snapshot if safe
+      const preflight = applyProposalChanges(
+        {
+          settings: cur.settings,
+          categories: cur.categories,
+          menu: cur.menu,
+          staff: cur.staff,
+          customModules: cur.customModules,
+          navigationOverrides: cur.navigationOverrides,
+          businessRules: cur.businessRules,
+          appVersion: cur.appVersion,
+          appVersions: cur.appVersions,
+        },
+        proposal,
+        actor,
+        { isAdmin: true, financialAuthorized: Boolean(options?.financialAuthorized) }
+      );
+
+      // Even if a rule patch looks invalid locally, send to server pipeline so it logs a genuine Failed deployment!
+      const localRuleCheck =
+        Object.keys(candidateRulesPatch).length > 0 ? validateBusinessRulesPatch(candidateRulesPatch) : { valid: true };
+
+      const pendingDep: DeploymentRecord = {
+        id: `dep-local-${Date.now()}`,
+        version: proposal.newVersionTag,
+        previousVersion: cur.appVersion,
+        status: 'Pending',
+        summary: proposal.summary,
+        source: 'ai_builder',
+        triggeredBy: actor,
+        startedAt: new Date().toISOString(),
+        testChecks: [],
+        changesCount: proposal.changes.length,
+        touchesFinancialData: proposal.touchesFinancialData,
+        backupSnapshotId: preflight.backupSnapshot?.id,
+      };
+      options?.onStatusChange?.(pendingDep);
+
+      try {
+        const resp = await fetch('/api/live-update/deploy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            actorRole: 'admin',
+            actorName: actor,
+            source: 'ai_builder',
+            previousVersion: cur.appVersion,
+            newVersion: proposal.newVersionTag,
+            summary: proposal.summary,
+            changesCount: proposal.changes.length,
+            touchesFinancialData: proposal.touchesFinancialData,
+            financialAuthorized: Boolean(options?.financialAuthorized),
+            backupSnapshotId: preflight.backupSnapshot?.id,
+            candidateRules: candidateRulesPatch,
+            candidateTaxRate,
+            candidateDelayedOrderMinutes,
+            hiddenScreens,
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          error?: string;
+          deployment?: DeploymentRecord;
+          release?: { version: string; businessRules: BusinessRulesConfig; summary: string; publishedAt: string };
+        };
+
+        if (data.deployment) {
+          options?.onStatusChange?.(data.deployment);
+          setState((prev) => ({
+            ...prev,
+            deployments: [data.deployment!, ...prev.deployments.filter((d) => d.id !== data.deployment!.id)].slice(0, 40),
+          }));
+        }
+
+        if (!resp.ok || !data.ok) {
+          addLog(
+            'Live Deployment Failed',
+            'Update Engine',
+            `Blocked v${proposal.newVersionTag}: ${data.error || 'Automated tests failed'}`.slice(0, 480)
+          );
+          showToast(data.error || 'Automated tests failed — live website unchanged', 'error');
+          return { ok: false, error: data.error || 'Deployment failed automated testing.', deployment: data.deployment };
+        }
+
+        if (!preflight.ok || !preflight.backupSnapshot || !localRuleCheck.valid) {
+          return { ok: false, error: preflight.error || 'Could not apply changes locally.', deployment: data.deployment };
+        }
+
+        const mergedRules = data.release?.businessRules
+          ? normalizeBusinessRules({
+              ...preflight.nextBusinessRules,
+              ...data.release.businessRules,
+            })
+          : preflight.nextBusinessRules || cur.businessRules;
+
+        setState((prev) => ({
+          ...prev,
+          settings: preflight.nextSettings || prev.settings,
+          categories: preflight.nextCategories || prev.categories,
+          menu: preflight.nextMenu || prev.menu,
+          staff: preflight.nextStaff || prev.staff,
+          customModules: preflight.nextCustomModules || prev.customModules,
+          navigationOverrides: preflight.nextNavigationOverrides || prev.navigationOverrides,
+          businessRules: mergedRules,
+          appVersion: preflight.nextVersion || prev.appVersion,
+          appVersions: [preflight.backupSnapshot!, ...prev.appVersions].slice(0, 30),
+          deployments: data.deployment
+            ? [data.deployment, ...prev.deployments.filter((d) => d.id !== data.deployment!.id)].slice(0, 40)
+            : prev.deployments,
+          aiHistory: prev.aiHistory.map((msg) =>
+            msg.proposal && (msg.proposal.id === proposal.id || msg.id === options?.messageId)
+              ? {
+                  ...msg,
+                  proposal: {
+                    ...msg.proposal,
+                    status: 'approved',
+                    appliedAt: new Date().toISOString(),
+                    approvedBy: actor,
+                  },
+                }
+              : msg
+          ),
+        }));
+
+        setLiveUpdateBanner({
+          version: preflight.nextVersion || proposal.newVersionTag,
+          summary: proposal.summary,
+          at: new Date().toISOString(),
+        });
+        addLog('Live Update Published', 'Update Engine', `v${preflight.nextVersion} published live to all terminals`.slice(0, 480));
+        showToast(`Published v${preflight.nextVersion} live across connected terminals`, 'success');
+        return { ok: true, deployment: data.deployment };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error during deployment.';
+        const failedDep: DeploymentRecord = {
+          ...pendingDep,
+          status: 'Failed',
+          completedAt: new Date().toISOString(),
+          errorMessage: msg,
+        };
+        options?.onStatusChange?.(failedDep);
+        setState((prev) => ({
+          ...prev,
+          deployments: [failedDep, ...prev.deployments].slice(0, 40),
+        }));
+        showToast(`Deployment failed: ${msg}`, 'error');
+        return { ok: false, error: msg, deployment: failedDep };
+      }
+    },
+    [addLog, setState, showToast]
+  );
+
+  const rejectAIProposal = useCallback(
+    (messageId: string, proposalId: string) => {
+      if (currentStaffRef.current?.role !== 'admin') return;
+      setState((prev) => ({
+        ...prev,
+        aiHistory: prev.aiHistory.map((msg) =>
+          msg.proposal && (msg.proposal.id === proposalId || msg.id === messageId)
+            ? { ...msg, proposal: { ...msg.proposal, status: 'rejected' } }
+            : msg
+        ),
+      }));
+      addLog('AI Builder Proposal Rejected', 'AI Builder', `Rejected proposal ${proposalId}`.slice(0, 480));
+      showToast('Proposal rejected — no changes applied', 'info');
+    },
+    [addLog, setState, showToast]
+  );
+
+  const createManualBackup = useCallback(
+    (label: string, summary = 'Manual configuration & module backup (orders, payments & credits untouched).'): ActionResult => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        return { ok: false, error: 'Only Admin can create system backups.' };
+      }
+      const cur = stateRef.current;
+      const snap = createVersionSnapshot(
+        {
+          settings: cur.settings,
+          categories: cur.categories,
+          menu: cur.menu,
+          staff: cur.staff,
+          customModules: cur.customModules,
+          navigationOverrides: cur.navigationOverrides,
+          businessRules: cur.businessRules,
+          appVersion: cur.appVersion,
+          appVersions: cur.appVersions,
+        },
+        {
+          label: label.trim() || `Manual Backup v${cur.appVersion}`,
+          summary,
+          source: 'manual_backup',
+          actorName: currentStaffRef.current.name,
+        }
+      );
+      setState((prev) => ({
+        ...prev,
+        appVersions: [snap, ...prev.appVersions].slice(0, 30),
+      }));
+      addLog('Created System Backup', 'Update Center', `${snap.label} (v${snap.version})`.slice(0, 480));
+      showToast(`Backup saved (${snap.label})`, 'success');
+      return { ok: true };
+    },
+    [addLog, setState, showToast]
+  );
+
+  const rollbackAppVersion = useCallback(
+    (versionId: string): ActionResult => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        return { ok: false, error: 'Only Admin can restore or roll back versions.' };
+      }
+      const cur = stateRef.current;
+      const target = cur.appVersions.find((v) => v.id === versionId);
+      if (!target) return { ok: false, error: 'Selected version backup not found.' };
+
+      const restored = rollbackToSnapshot(
+        {
+          settings: cur.settings,
+          categories: cur.categories,
+          menu: cur.menu,
+          staff: cur.staff,
+          customModules: cur.customModules,
+          navigationOverrides: cur.navigationOverrides,
+          businessRules: cur.businessRules,
+          appVersion: cur.appVersion,
+          appVersions: cur.appVersions,
+        },
+        target
+      );
+      const preRollbackBackup = createVersionSnapshot(
+        {
+          settings: cur.settings,
+          categories: cur.categories,
+          menu: cur.menu,
+          staff: cur.staff,
+          customModules: cur.customModules,
+          navigationOverrides: cur.navigationOverrides,
+          businessRules: cur.businessRules,
+          appVersion: cur.appVersion,
+          appVersions: cur.appVersions,
+        },
+        {
+          label: `Pre-rollback snapshot (v${cur.appVersion})`,
+          summary: `Automatic safety snapshot before rolling back to ${target.label}`,
+          source: 'manual_backup',
+          actorName: currentStaffRef.current.name,
+        }
+      );
+
+      setState((prev) => ({
+        ...prev,
+        settings: restored.nextSettings,
+        categories: restored.nextCategories,
+        menu: restored.nextMenu,
+        staff: restored.nextStaff,
+        customModules: restored.nextCustomModules,
+        navigationOverrides: restored.nextNavigationOverrides,
+        businessRules: restored.nextBusinessRules,
+        appVersion: restored.nextVersion,
+        appVersions: [preRollbackBackup, ...prev.appVersions].slice(0, 30),
+      }));
+
+      // Broadcast rollback to server SSE hub so all connected terminals synchronize immediately
+      void fetch('/api/live-update/deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actorRole: 'admin',
+          actorName: currentStaffRef.current.name,
+          source: 'rollback',
+          previousVersion: cur.appVersion,
+          newVersion: restored.nextVersion,
+          summary: `Rollback to ${target.label} (v${target.version})`,
+          changesCount: 1,
+          touchesFinancialData: true,
+          financialAuthorized: true,
+          candidateRules: restored.nextBusinessRules,
+          candidateTaxRate: restored.nextSettings.taxRate,
+        }),
+      }).catch(() => {});
+
+      addLog('Rolled Back Version', 'Update Center', `Restored ${target.label} (v${target.version}); financial records preserved`.slice(0, 480));
+      showToast(`Restored to v${target.version} (${target.label})`, 'success');
+      return { ok: true };
+    },
+    [addLog, setState, showToast]
+  );
+
+  const publishAppUpdate = useCallback(
+    (update: AppUpdateEntry): ActionResult => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        return { ok: false, error: 'Only Admin can publish system updates.' };
+      }
+      const cur = stateRef.current;
+      const backup = createVersionSnapshot(
+        {
+          settings: cur.settings,
+          categories: cur.categories,
+          menu: cur.menu,
+          staff: cur.staff,
+          customModules: cur.customModules,
+          navigationOverrides: cur.navigationOverrides,
+          businessRules: cur.businessRules,
+          appVersion: cur.appVersion,
+          appVersions: cur.appVersions,
+        },
+        {
+          label: `Auto-backup before v${update.version}`,
+          summary: `Automatic backup before publishing ${update.title}`,
+          source: 'update_center',
+          actorName: currentStaffRef.current.name,
+        }
+      );
+
+      const nextRules = update.applyPatch?.businessRules
+        ? normalizeBusinessRules({ ...cur.businessRules, ...update.applyPatch.businessRules })
+        : cur.businessRules;
+
+      setState((prev) => {
+        const nextModules = [...prev.customModules];
+        if (update.applyPatch?.customModules) {
+          for (const mod of update.applyPatch.customModules) {
+            if (!nextModules.some((m) => m.id === mod.id)) {
+              nextModules.unshift(mod);
+            }
+          }
+        }
+        return {
+          ...prev,
+          appVersion: update.version,
+          businessRules: nextRules,
+          settings: {
+            ...prev.settings,
+            delayedOrderMinutes:
+              typeof update.applyPatch?.delayedOrderMinutes === 'number'
+                ? update.applyPatch.delayedOrderMinutes
+                : prev.settings.delayedOrderMinutes,
+            soundAlerts:
+              typeof update.applyPatch?.soundAlerts === 'boolean'
+                ? update.applyPatch.soundAlerts
+                : prev.settings.soundAlerts,
+          },
+          customModules: nextModules,
+          appVersions: [backup, ...prev.appVersions].slice(0, 30),
+        };
+      });
+
+      void fetch('/api/live-update/deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actorRole: 'admin',
+          actorName: currentStaffRef.current.name,
+          source: 'update_center',
+          previousVersion: cur.appVersion,
+          newVersion: update.version,
+          summary: update.title,
+          changesCount: 1,
+          touchesFinancialData: Boolean(update.applyPatch?.businessRules),
+          financialAuthorized: true,
+          candidateRules: nextRules,
+          candidateDelayedOrderMinutes: update.applyPatch?.delayedOrderMinutes,
+        }),
+      }).catch(() => {});
+
+      addLog('Published System Update', 'Update Center', `Updated to v${update.version} — ${update.title}`.slice(0, 480));
+      showToast(`Published v${update.version} (${update.title})`, 'success');
+      return { ok: true };
+    },
+    [addLog, setState, showToast]
+  );
+
   const value: POSContextValue = {
     state,
     currentStaff,
@@ -2696,6 +4325,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     centralUnlocked,
     viewPrintUnlocked,
     openShift,
+    connectedTerminalsCount,
+    liveUpdateBanner,
+    dismissLiveUpdateBanner,
     navigate,
     setSelectedTableId,
     setReceiptOrder,
@@ -2750,6 +4382,19 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     markNotificationRead,
     markAllNotificationsRead,
     exportCsvBackup,
+    upsertMediaAsset,
+    deleteMediaAsset,
+    resolveMediaAssetUrl,
+    applyLogoFromMedia,
+    assignMediaToMenuItem,
+    assignMediaToCategory,
+    addAIHistoryMessage,
+    applyAIProposal,
+    deployAIProposalLive,
+    rejectAIProposal,
+    createManualBackup,
+    rollbackAppVersion,
+    publishAppUpdate,
   };
 
   return <POSContext.Provider value={value}>{children}</POSContext.Provider>;

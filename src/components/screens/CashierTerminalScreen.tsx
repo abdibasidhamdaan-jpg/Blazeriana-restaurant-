@@ -11,6 +11,7 @@ import {
 import { usePOS } from '../../context/POSContext';
 import { formatMoney, Order } from '../../types/pos';
 import { PaymentModal } from '../common/PaymentModal';
+import { CustomerCreditReportsScreen } from './CustomerCreditReportsScreen';
 
 export const CashierTerminalScreen: React.FC = () => {
   const {
@@ -25,9 +26,9 @@ export const CashierTerminalScreen: React.FC = () => {
     issueReceipt,
     showToast,
   } = usePOS();
-  const { settings, orders, shifts, issuedReceipts } = state;
+  const { settings, orders, shifts, issuedReceipts, businessRules, appVersion } = state;
 
-  const [tab, setTab] = useState<'incoming' | 'bills' | 'paid' | 'waiters' | 'shifts'>('incoming');
+  const [tab, setTab] = useState<'incoming' | 'bills' | 'paid' | 'waiters' | 'shifts' | 'credit'>('incoming');
   const [openingCash, setOpeningCash] = useState('250');
   const [closingCashModal, setClosingCashModal] = useState(false);
   const [actualCashInput, setActualCashInput] = useState('');
@@ -106,6 +107,15 @@ export const CashierTerminalScreen: React.FC = () => {
               No active cashier shift. Waiters cannot send orders to Kitchen or Barista until a shift is opened.
             </p>
           )}
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-2 gap-y-0.5">
+            <span className="font-semibold text-blue-600 dark:text-blue-400">Live v{appVersion}</span>
+            <span>· Tax {settings.taxRate}% ({businessRules.taxCalculationMode})</span>
+            <span>· Round ${businessRules.roundingStep.toFixed(2)}</span>
+            {businessRules.serviceChargeRate > 0 && (
+              <span>· Service {businessRules.serviceChargeRate}% ({businessRules.serviceChargeAppliesTo})</span>
+            )}
+            <span>· Max Disc {businessRules.maxCashierDiscountPercent}%</span>
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -174,6 +184,7 @@ export const CashierTerminalScreen: React.FC = () => {
           { id: 'paid', label: `Paid & Refunds (${paidOrders.length})` },
           { id: 'waiters', label: 'Waiter Sales' },
           { id: 'shifts', label: 'Shift Reports' },
+          { id: 'credit', label: `Customer Credit (${state.customers.filter((c) => c.balance > 0).length})` },
         ] as const).map((item) => (
           <button
             key={item.id}
@@ -479,6 +490,10 @@ export const CashierTerminalScreen: React.FC = () => {
             </div>
           ))}
         </div>
+      )}
+
+      {tab === 'credit' && (
+        <CustomerCreditReportsScreen />
       )}
 
       {/* Payment & Quick New Customer Modal */}

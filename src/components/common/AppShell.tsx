@@ -46,12 +46,16 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
     updateSettings,
     markAllNotificationsRead,
     showToast,
+    liveUpdateBanner,
+    dismissLiveUpdateBanner,
   } = usePOS();
   const [notifOpen, setNotifOpen] = useState(false);
 
   const unread = state.notifications.filter((n) => !n.read).length;
 
   const allowedNav = NAV_ITEMS.filter((item) => {
+    const override = state.navigationOverrides?.[item.id];
+    if (override?.hidden && item.id !== 'admin') return false;
     if (!currentStaff) return item.id === screen;
     if (currentStaff.role === 'admin' || currentStaff.role === 'manager') return true;
     return currentStaff.permissions.allowedDepartments.includes(item.dept as never);
@@ -76,12 +80,12 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
   return (
     <div className="min-h-screen flex flex-col bg-slate-100 dark:bg-[#080E1E] text-slate-900 dark:text-slate-100">
       <header className="sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800 no-print">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 h-15 flex items-center justify-between gap-4">
+        <div className="max-w-[1600px] mx-auto px-3 sm:px-4 h-15 flex items-center justify-between gap-2.5">
           {/* Brand */}
           <button
             type="button"
             onClick={() => navigate(currentStaff ? 'welcome' : 'login')}
-            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
           >
             {state.settings.logoDataUrl ? (
               <img src={state.settings.logoDataUrl} alt="" className="w-8 h-8 rounded-lg object-cover" />
@@ -90,13 +94,13 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
                 <UtensilsCrossed className="w-4 h-4 text-white" />
               </div>
             )}
-            <span className="font-display font-bold text-sm sm:text-base tracking-tight hidden sm:inline">
+            <span className="font-display font-bold text-sm tracking-tight hidden xl:inline">
               {state.settings.appName}
             </span>
           </button>
 
           {/* Horizontal scrollable station nav */}
-          <nav className="flex-1 flex items-center gap-1 overflow-x-auto pos-scroll py-1">
+          <nav className="flex-1 flex items-center gap-1 overflow-x-auto pos-scroll py-1 min-w-0">
             {allowedNav.map((item) => {
               const Icon = item.icon;
               const active = screen === item.id;
@@ -105,14 +109,14 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
                   key={item.id}
                   type="button"
                   onClick={() => navigate(item.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     active
                       ? 'bg-blue-600 text-white'
                       : 'text-slate-300 hover:bg-slate-800 hover:text-white'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{t(state.settings.language, item.labelKey)}</span>
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{state.navigationOverrides?.[item.id]?.label || t(state.settings.language, item.labelKey)}</span>
                 </button>
               );
             })}
@@ -185,10 +189,26 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
               {state.settings.darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
+            {currentStaff && (
+              <div
+                data-testid="active-user-badge"
+                title={`${currentStaff.name} (${currentStaff.role})`}
+                className="hidden sm:inline-flex items-center gap-1.5 pl-1 pr-2.5 py-1 rounded-xl bg-slate-800/90 border border-slate-700/80 max-w-[140px]"
+              >
+                <span className="w-6 h-6 rounded-lg bg-gradient-to-br from-violet-500 to-indigo-600 text-[10px] font-bold text-white flex items-center justify-center shrink-0">
+                  {currentStaff.initials}
+                </span>
+                <span className="text-xs font-semibold text-slate-100 truncate">
+                  {currentStaff.name.split(' ')[0]}
+                </span>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={logoutStaff}
               aria-label="Logout"
+              title="Logout"
               className="p-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
@@ -196,6 +216,24 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
           </div>
         </div>
       </header>
+
+      {liveUpdateBanner && (
+        <div
+          data-testid="live-update-toast"
+          className="no-print bg-emerald-600 text-white px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
+        >
+          <span className="font-semibold">
+            Live update v{liveUpdateBanner.version} applied automatically: {liveUpdateBanner.summary}
+          </span>
+          <button
+            type="button"
+            onClick={dismissLiveUpdateBanner}
+            className="px-2.5 py-0.5 rounded bg-white/20 hover:bg-white/30 font-bold cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <main className="flex-1 flex flex-col min-h-0">{children}</main>
     </div>

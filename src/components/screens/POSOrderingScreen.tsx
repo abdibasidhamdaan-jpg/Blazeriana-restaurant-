@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ChefHat,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { usePOS } from '../../context/POSContext';
 import { t } from '../../lib/i18n';
+import { clearDraftCart, loadDraftCart, saveDraftCart } from '../../lib/persistence';
 import {
   formatMoney,
   MenuItem,
@@ -22,6 +23,7 @@ import {
   OrderType,
   ProductVariant,
 } from '../../types/pos';
+import { calculateOrderTotals, validateDiscountAgainstRules } from '../../lib/businessRules';
 
 export const POSOrderingScreen: React.FC = () => {
   const {
@@ -35,16 +37,30 @@ export const POSOrderingScreen: React.FC = () => {
     navigate,
     showToast,
   } = usePOS();
-  const { settings, categories, menu, tables, orders, customers } = state;
+  const { settings, categories, menu, tables, orders, customers, businessRules } = state;
 
-  const [orderType, setOrderType] = useState<OrderType>('dine-in');
+  const [initialDraft] = useState(() => loadDraftCart());
+  const [orderType, setOrderType] = useState<OrderType>(() => initialDraft?.orderType || 'dine-in');
   const [activeCat, setActiveCat] = useState<string>('all');
   const [search, setSearch] = useState('');
-  const [cart, setCart] = useState<OrderItem[]>([]);
-  const [orderNotes, setOrderNotes] = useState('');
-  const [discountInput, setDiscountInput] = useState('');
-  const [deliveryAddress, setDeliveryAddress] = useState('');
-  const [customerId, setCustomerId] = useState('');
+  const [cart, setCart] = useState<OrderItem[]>(() => initialDraft?.cart || []);
+  const [orderNotes, setOrderNotes] = useState(() => initialDraft?.orderNotes || '');
+  const [discountInput, setDiscountInput] = useState(() => initialDraft?.discountInput || '');
+  const [deliveryAddress, setDeliveryAddress] = useState(() => initialDraft?.deliveryAddress || '');
+  const [customerId, setCustomerId] = useState(() => initialDraft?.customerId || '');
+
+  useEffect(() => {
+    saveDraftCart({
+      orderType,
+      cart,
+      orderNotes,
+      discountInput,
+      deliveryAddress,
+      customerId,
+      selectedTableId,
+      updatedAt: Date.now(),
+    });
+  }, [orderType, cart, orderNotes, discountInput, deliveryAddress, customerId, selectedTableId]);
   const [customizeItem, setCustomizeItem] = useState<MenuItem | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<ProductVariant | null>(null);
   const [selectedMods, setSelectedMods] = useState<string[]>([]);
@@ -140,12 +156,30 @@ export const POSOrderingScreen: React.FC = () => {
   };
 
   const subtotal = useMemo(() => cart.reduce((s, i) => s + i.unitPrice * i.qty, 0), [cart]);
-  const tax = useMemo(() => Number(((subtotal * settings.taxRate) / 100).toFixed(2)), [subtotal, settings.taxRate]);
-  const discount = useMemo(
+  const rawDiscount = useMemo(
     () => (currentStaff?.permissions.canApplyDiscounts ? Math.max(0, Number(discountInput) || 0) : 0),
     [discountInput, currentStaff]
   );
-  const total = Math.max(0, subtotal + tax - discount);
+  const discountValidation = useMemo(
+    () => validateDiscountAgainstRules(rawDiscount, subtotal, currentStaff?.role, businessRules),
+    [rawDiscount, subtotal, currentStaff?.role, businessRules]
+  );
+  const computedTotals = useMemo(
+    () =>
+      calculateOrderTotals(
+        {
+          subtotal,
+          taxRate: settings.taxRate,
+          discount: discountValidation.appliedAmount,
+          orderType,
+        },
+        businessRules
+      ),
+    [subtotal, settings.taxRate, discountValidation.appliedAmount, orderType, businessRules]
+  );
+  const tax = computedTotals.tax;
+  const discount = computedTotals.discount;
+  const total = computedTotals.total;
 
   const handleSubmitOrder = () => {
     if (isSubmitting) return;
@@ -192,6 +226,7 @@ export const POSOrderingScreen: React.FC = () => {
       }
 
       // Confirmed saved & sent: clear only the temporary composer state (never clear orders/tables)
+      clearDraftCart();
       setCart([]);
       setOrderNotes('');
       setDiscountInput('');
@@ -289,16 +324,52 @@ export const POSOrderingScreen: React.FC = () => {
               key={cat.id}
               type="button"
               onClick={() => setActiveCat(cat.id)}
-              className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
                 activeCat === cat.id
                   ? 'border-blue-600 bg-blue-600 text-white'
                   : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] text-slate-700 dark:text-slate-300'
               }`}
             >
-              {cat.name}
+              {cat.imageUrl && (
+                <img
+                  src={cat.imageUrl}
+                  alt=""
+                  className="w-4 h-4 rounded object-cover shrink-0"
+                />
+              )}
+              <span>{cat.name}</span>
             </button>
           ))}
         </div>
+
+        {state.customModules.some((m) => m.target === 'pos') && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {state.customModules
+              .filter((m) => m.target === 'pos')
+              .slice(0, 2)
+              .map((mod) => (
+                <div
+                  key={mod.id}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] px-3.5 py-2.5 text-xs flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold truncate">{mod.title}</div>
+                    <div className="text-[11px] text-slate-500 truncate">{mod.description}</div>
+                  </div>
+                  {mod.actionScreen && (
+                    <button
+                      type="button"
+                      onClick={() => navigate(mod.actionScreen!)}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold text-white shrink-0 cursor-pointer"
+                      style={{ backgroundColor: mod.accentColor || '#2563EB' }}
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+              ))}
+          </div>
+        )}
 
         {/* Product Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3.5 overflow-y-auto pos-scroll pr-1">
@@ -517,23 +588,57 @@ export const POSOrderingScreen: React.FC = () => {
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-500">{t(settings.language, 'tax')} ({settings.taxRate}%)</span>
+              <span className="text-slate-500">
+                {t(settings.language, 'tax')} ({settings.taxRate}% {computedTotals.taxMode === 'inclusive' ? 'incl.' : 'excl.'})
+              </span>
               <span className="font-mono-num font-semibold">
                 {formatMoney(tax, settings.currency, settings.exchangeRate)}
               </span>
             </div>
+            {computedTotals.serviceCharge > 0 && (
+              <div className="flex justify-between">
+                <span className="text-slate-500">Service ({businessRules.serviceChargeRate}%)</span>
+                <span className="font-mono-num font-semibold">
+                  {formatMoney(computedTotals.serviceCharge, settings.currency, settings.exchangeRate)}
+                </span>
+              </div>
+            )}
+            {computedTotals.deliveryFee > 0 && (
+              <div className="flex justify-between">
+                <span className="text-slate-500">Delivery Fee</span>
+                <span className="font-mono-num font-semibold">
+                  {formatMoney(computedTotals.deliveryFee, settings.currency, settings.exchangeRate)}
+                </span>
+              </div>
+            )}
+            {computedTotals.roundingAdjustment !== 0 && (
+              <div className="flex justify-between text-[11px] text-slate-500">
+                <span>Rounding ({businessRules.roundingStep.toFixed(2)})</span>
+                <span className="font-mono-num">
+                  {computedTotals.roundingAdjustment > 0 ? '+' : ''}
+                  {computedTotals.roundingAdjustment.toFixed(2)}
+                </span>
+              </div>
+            )}
             {currentStaff?.permissions.canApplyDiscounts && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500">{t(settings.language, 'discount')} (USD)</span>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.5"
-                  value={discountInput}
-                  onChange={(e) => setDiscountInput(e.target.value)}
-                  placeholder="0.00"
-                  className="w-24 text-right font-mono-num px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                />
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">
+                    {t(settings.language, 'discount')} (USD{currentStaff.role !== 'admin' && currentStaff.role !== 'manager' ? ` · max ${businessRules.maxCashierDiscountPercent}%` : ''})
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.5"
+                    value={discountInput}
+                    onChange={(e) => setDiscountInput(e.target.value)}
+                    placeholder="0.00"
+                    className="w-24 text-right font-mono-num px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                  />
+                </div>
+                {!discountValidation.allowed && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400">{discountValidation.reason}</p>
+                )}
               </div>
             )}
             <div className="flex justify-between items-baseline pt-2 border-t border-slate-200 dark:border-slate-800">

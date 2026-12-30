@@ -14,13 +14,16 @@ import {
 import { Download, Printer } from 'lucide-react';
 import { usePOS } from '../../context/POSContext';
 import { formatMoney } from '../../types/pos';
+import { computeCustomerCreditSummary } from '../../lib/creditReports';
 
 type ReportTab = 'pos' | 'kitchen' | 'barista' | 'cashier' | 'waiter' | 'inventory' | 'expenses' | 'debts';
 type Period = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom';
 
 const PIE_COLORS = ['#2563EB', '#7C3AED', '#10B981', '#F59E0B', '#EC4899', '#06B6D4'];
 
-export const ReportsModule: React.FC = () => {
+export const ReportsModule: React.FC<{ onOpenCreditReports?: () => void }> = ({
+  onOpenCreditReports,
+}) => {
   const { state, exportCsvBackup } = usePOS();
   const { settings, orders, inventory, expenses, customers, shifts } = state;
 
@@ -363,28 +366,48 @@ export const ReportsModule: React.FC = () => {
 
         {tab === 'debts' && (
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] overflow-x-auto">
-            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex justify-between text-sm font-bold">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-sm font-bold">
               <span>Total Outstanding Credit</span>
-              <span className="font-mono-num text-amber-500">{formatMoney(totalDebt, settings.currency, settings.exchangeRate)}</span>
+              <div className="flex items-center gap-3">
+                <span className="font-mono-num text-amber-500">{formatMoney(totalDebt, settings.currency, settings.exchangeRate)}</span>
+                {onOpenCreditReports && (
+                  <button
+                    type="button"
+                    onClick={onOpenCreditReports}
+                    className="btn-pos-gradient px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer no-print"
+                  >
+                    Full Credit Statements
+                  </button>
+                )}
+              </div>
             </div>
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 text-left">
                   <th className="p-3.5">Customer</th>
                   <th className="p-3.5">Phone</th>
+                  <th className="p-3.5">Status</th>
+                  <th className="p-3.5 text-right">Original Credit</th>
+                  <th className="p-3.5 text-right">Paid</th>
                   <th className="p-3.5 text-right">Balance</th>
                   <th className="p-3.5 text-right">Limit</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {customers.map((c) => (
-                  <tr key={c.id}>
-                    <td className="p-3.5 font-semibold">{c.name}</td>
-                    <td className="p-3.5">{c.phone}</td>
-                    <td className="p-3.5 text-right font-mono-num font-bold text-amber-500">{formatMoney(c.balance, settings.currency, settings.exchangeRate)}</td>
-                    <td className="p-3.5 text-right font-mono-num">{formatMoney(c.creditLimit, settings.currency, settings.exchangeRate)}</td>
-                  </tr>
-                ))}
+                {customers.map((c) => {
+                  const s = computeCustomerCreditSummary(c, orders);
+                  return (
+                    <tr key={c.id}>
+                      <td className="p-3.5 font-semibold">{c.name}</td>
+                      <td className="p-3.5">{c.phone}</td>
+                      <td className="p-3.5 capitalize font-semibold">{s.status === 'partial' ? 'Partially Paid' : s.status}</td>
+                      <td className="p-3.5 text-right font-mono-num">{formatMoney(s.originalCredit, settings.currency, settings.exchangeRate)}</td>
+                      <td className="p-3.5 text-right font-mono-num text-emerald-600 dark:text-emerald-400">{formatMoney(s.totalPaid, settings.currency, settings.exchangeRate)}</td>
+                      <td className="p-3.5 text-right font-mono-num font-bold text-amber-500">{formatMoney(s.remainingBalance, settings.currency, settings.exchangeRate)}</td>
+                      <td className="p-3.5 text-right font-mono-num">{formatMoney(c.creditLimit, settings.currency, settings.exchangeRate)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

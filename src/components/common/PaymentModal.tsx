@@ -26,6 +26,7 @@ import {
 } from '../../types/pos';
 import { getEffectiveReceiptConfig } from '../../lib/receiptBuilder';
 import { shareReceiptRecord } from '../../lib/receiptExport';
+import { calculateOrderTotals, validateDiscountAgainstRules } from '../../lib/businessRules';
 
 interface PaymentModalProps {
   orders: Order[];
@@ -45,7 +46,7 @@ const PAYMENT_METHODS: { id: PaymentMethod; label: string }[] = [
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({ orders: initialOrders, table, onClose }) => {
   const { state, currentStaff, processPayment, upsertCustomer, issueReceipt, showToast } = usePOS();
-  const { settings, customers } = state;
+  const { settings, customers, businessRules } = state;
   const receiptConfig = getEffectiveReceiptConfig(settings);
 
   // Always read live orders from global state so partial payments refresh balances immediately
@@ -82,16 +83,38 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ orders: initialOrder
   const existingTipTotal = targetOrders.reduce((s, o) => s + (o.tip ?? 0), 0);
   const baseSubtotalForDefaults = targetOrders.reduce((s, o) => s + o.subtotal, 0);
   const existingServiceTotal = targetOrders.reduce((s, o) => s + (o.serviceCharge ?? 0), 0);
+  const effectiveRules = useMemo(
+    () => ({
+      ...businessRules,
+      serviceChargeRate:
+        businessRules.serviceChargeRate > 0
+          ? businessRules.serviceChargeRate
+          : receiptConfig.serviceChargeRate || 0,
+      deliveryFee:
+        typeof businessRules.deliveryFee === 'number'
+          ? businessRules.deliveryFee
+          : receiptConfig.deliveryFee || 0,
+    }),
+    [businessRules, receiptConfig.serviceChargeRate, receiptConfig.deliveryFee]
+  );
+
   const defaultServiceFee =
     existingServiceTotal > 0
       ? existingServiceTotal
-      : Number(((baseSubtotalForDefaults * (receiptConfig.serviceChargeRate || 0)) / 100).toFixed(2));
+      : calculateOrderTotals(
+          {
+            subtotal: baseSubtotalForDefaults,
+            taxRate: settings.taxRate,
+            orderType: primaryOrder?.orderType,
+          },
+          effectiveRules
+        ).serviceCharge;
   const existingDeliveryTotal = targetOrders.reduce((s, o) => s + (o.deliveryFee ?? 0), 0);
   const defaultDeliveryFee =
     existingDeliveryTotal > 0
       ? existingDeliveryTotal
       : primaryOrder?.orderType === 'delivery'
-      ? Number((receiptConfig.deliveryFee || 0).toFixed(2))
+      ? Number((effectiveRules.deliveryFee || 0).toFixed(2))
       : 0;
 
   const [discountInput, setDiscountInput] = useState(() => existingDiscountTotal.toFixed(2));
@@ -103,49 +126,55 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ orders: initialOrder
 
   const totals = useMemo(() => {
     const subtotal = targetOrders.reduce((s, o) => s + o.subtotal, 0);
-    const tax = targetOrders.reduce((s, o) => s + o.tax, 0);
     const baseDiscount = targetOrders.reduce((s, o) => s + o.discount, 0);
     const requestedDiscount =
       currentStaff?.permissions.canApplyDiscounts && discountInput !== ''
         ? Math.max(0, Number(discountInput) || 0)
         : baseDiscount;
-    const extraDiscount = Math.max(0, requestedDiscount - baseDiscount);
-    const totalDiscount = baseDiscount + extraDiscount;
-    const serviceFee =
-      existingServiceTotal > 0
-        ? existingServiceTotal
-        : Number(((subtotal * (receiptConfig.serviceChargeRate || 0)) / 100).toFixed(2));
-    const deliveryFee =
-      existingDeliveryTotal > 0
-        ? existingDeliveryTotal
-        : primaryOrder?.orderType === 'delivery'
-        ? Number((receiptConfig.deliveryFee || 0).toFixed(2))
-        : 0;
-    const tip = Math.max(0, Number(tipInput) || 0);
-    const grossTotal = Math.max(0, subtotal + tax + serviceFee + deliveryFee + tip - totalDiscount);
-    const paid = targetOrders.reduce((s, o) => s + o.paidAmount, 0);
-    const balance = Math.max(0, Number((grossTotal - paid).toFixed(2)));
-    return {
+    const discCheck = validateDiscountAgainstRules(
+      requestedDiscount,
       subtotal,
-      tax,
+      currentStaff?.role,
+      effectiveRules
+    );
+    const totalDiscount = Math.max(baseDiscount, discCheck.appliedAmount);
+    const extraDiscount = Math.max(0, totalDiscount - baseDiscount);
+    const computed = calculateOrderTotals(
+      {
+        subtotal,
+        taxRate: settings.taxRate,
+        discount: totalDiscount,
+        orderType: primaryOrder?.orderType,
+        serviceChargeOverride: existingServiceTotal > 0 ? existingServiceTotal : undefined,
+        deliveryFeeOverride: existingDeliveryTotal > 0 ? existingDeliveryTotal : undefined,
+        tip: Math.max(0, Number(tipInput) || 0),
+      },
+      effectiveRules
+    );
+    const paid = targetOrders.reduce((s, o) => s + o.paidAmount, 0);
+    const balance = Math.max(0, Number((computed.total - paid).toFixed(2)));
+    return {
+      subtotal: computed.subtotal,
+      tax: computed.tax,
       baseDiscount,
       extraDiscount,
-      totalDiscount,
-      serviceFee,
-      deliveryFee,
-      tip,
-      grossTotal,
+      totalDiscount: computed.discount,
+      serviceFee: computed.serviceCharge,
+      deliveryFee: computed.deliveryFee,
+      tip: computed.tip,
+      grossTotal: computed.total,
       paid,
       balance,
     };
   }, [
     currentStaff?.permissions.canApplyDiscounts,
+    currentStaff?.role,
     discountInput,
+    effectiveRules,
     existingDeliveryTotal,
     existingServiceTotal,
     primaryOrder?.orderType,
-    receiptConfig.deliveryFee,
-    receiptConfig.serviceChargeRate,
+    settings.taxRate,
     targetOrders,
     tipInput,
   ]);

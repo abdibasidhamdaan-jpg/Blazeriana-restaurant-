@@ -3,9 +3,10 @@ import { Palette, Receipt, Shield, Upload } from 'lucide-react';
 import { usePOS } from '../../context/POSContext';
 import { CurrencyCode, THEME_PRESETS } from '../../types/pos';
 import { ReceiptDesignModule } from './ReceiptDesignModule';
+import { processUploadedImageFile } from '../../lib/mediaStorage';
 
 export const SettingsModule: React.FC = () => {
-  const { state, currentStaff, updateSettings, updateSpecialPin, showToast } = usePOS();
+  const { state, currentStaff, updateSettings, updateSpecialPin, upsertMediaAsset, showToast } = usePOS();
   const { settings } = state;
   const isAdmin = currentStaff?.role === 'admin';
 
@@ -13,19 +14,37 @@ export const SettingsModule: React.FC = () => {
   const [centralPin, setCentralPin] = useState('');
   const [viewPrintPin, setViewPrintPin] = useState('');
 
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 350000) {
-      showToast('Please upload a logo image under 350 KB.', 'error');
-      return;
+    try {
+      const processed = await processUploadedImageFile(file, { maxWidth: 1024, maxHeight: 1024, quality: 0.9 });
+      const now = new Date().toISOString();
+      await upsertMediaAsset(
+        {
+          id: `med-logo-${Date.now()}`,
+          name: file.name,
+          mimeType: processed.mimeType,
+          category: 'logo',
+          originalSize: processed.originalSize,
+          optimizedSize: processed.optimizedSize,
+          width: processed.width,
+          height: processed.height,
+          chunkCount: 1,
+          thumbnailUrl: processed.thumbnailUrl,
+          uploadedBy: currentStaff?.name || 'Admin',
+          createdAt: now,
+          updatedAt: now,
+        },
+        processed.dataUrl
+      );
+      updateSettings({ logoDataUrl: processed.thumbnailUrl });
+      showToast('Restaurant logo optimized & updated across all terminals', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not upload logo.', 'error');
+    } finally {
+      e.target.value = '';
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      updateSettings({ logoDataUrl: String(reader.result || '') });
-      showToast('Restaurant logo updated', 'success');
-    };
-    reader.readAsDataURL(file);
   };
 
   return (
@@ -109,7 +128,7 @@ export const SettingsModule: React.FC = () => {
           <label className="btn-pos-gradient px-4 py-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-2 cursor-pointer">
             <Upload className="w-4 h-4" />
             <span>Upload Restaurant Logo</span>
-            <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
+            <input type="file" accept=".jpg,.jpeg,.png,.webp,.svg,image/jpeg,image/png,image/webp,image/svg+xml" onChange={handleLogoUpload} className="hidden" />
           </label>
           {settings.logoDataUrl && (
             <button

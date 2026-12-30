@@ -102,6 +102,7 @@ export interface MenuCategory {
   name: string;
   station: Station;
   sortOrder: number;
+  imageUrl?: string;
 }
 
 export interface ProductVariant {
@@ -431,12 +432,43 @@ export interface PurchaseRecord {
   createdAt: string;
 }
 
+export type CreditPaymentMethod = 'cash' | 'card' | 'zaad' | 'edahab' | 'mobile';
+export type CreditStatus = 'paid' | 'partial' | 'unpaid';
+
+export interface CreditLineItem {
+  menuItemId?: string;
+  name: string;
+  qty: number;
+  unitPrice: number;
+  total: number;
+  station?: Station;
+  variantName?: string;
+  modifiers?: string[];
+}
+
 export interface CustomerCreditEntry {
   id: string;
   type: 'charge' | 'payment';
   amount: number;
   note: string;
   createdAt: string;
+  orderId?: string;
+  orderNumber?: string;
+  invoiceNumber?: string;
+  receiptNumber?: string;
+  tableNumber?: string | null;
+  orderType?: OrderType;
+  items?: CreditLineItem[];
+  orderTotal?: number;
+  waiterId?: string;
+  waiterName?: string;
+  cashierId?: string;
+  cashierName?: string;
+  paymentMethod?: CreditPaymentMethod;
+  balanceBefore?: number;
+  balanceAfter?: number;
+  shiftId?: string | null;
+  idempotencyKey?: string;
 }
 
 export interface Customer {
@@ -452,6 +484,7 @@ export interface Customer {
   totalSpent: number;
   history: CustomerCreditEntry[];
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface Reservation {
@@ -736,4 +769,194 @@ export function formatElapsed(isoString: string | null): string {
   const h = Math.floor(mins / 60);
   const m = mins % 60;
   return `${h}h ${m}m`;
+}
+
+// ---------- Media Manager & Storage Types ----------
+
+export type MediaCategory =
+  | 'logo'
+  | 'menu'
+  | 'food'
+  | 'drinks'
+  | 'category'
+  | 'banner'
+  | 'other';
+
+export interface MediaAsset {
+  id: string;
+  name: string;
+  mimeType: string;
+  category: MediaCategory;
+  originalSize: number;
+  optimizedSize: number;
+  width: number;
+  height: number;
+  chunkCount: number;
+  thumbnailUrl: string;
+  altText?: string;
+  linkedEntityId?: string;
+  uploadedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---------- AI App Builder & Update Center Types ----------
+
+export interface CustomDashboardModule {
+  id: string;
+  title: string;
+  description: string;
+  target: 'admin' | 'welcome' | 'pos';
+  kind: 'kpi' | 'action_link' | 'note_card' | 'quick_report';
+  accentColor: string;
+  valueText?: string;
+  actionScreen?: ScreenId;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface NavigationOverride {
+  label?: string;
+  hidden?: boolean;
+}
+
+export type NavigationOverrides = Partial<Record<ScreenId, NavigationOverride>>;
+
+export type AIBuilderChangeKind =
+  | 'theme'
+  | 'branding'
+  | 'navigation'
+  | 'custom_module'
+  | 'remove_module'
+  | 'menu_item'
+  | 'menu_category'
+  | 'staff_permission'
+  | 'business_rule'
+  | 'setting'
+  | 'diagnostic';
+
+export interface AIBuilderChange {
+  id: string;
+  kind: AIBuilderChangeKind;
+  title: string;
+  description: string;
+  targetKey: string;
+  beforePreview?: string;
+  afterPreview?: string;
+  touchesFinancialData: boolean;
+  payload: Record<string, unknown>;
+}
+
+export interface AIBuilderProposal {
+  id: string;
+  summary: string;
+  reasoning: string;
+  riskLevel: 'low' | 'medium' | 'high';
+  touchesFinancialData: boolean;
+  newVersionTag: string;
+  changes: AIBuilderChange[];
+  createdAt: string;
+  status: 'pending' | 'approved' | 'rejected' | 'staged';
+  appliedAt?: string;
+  approvedBy?: string;
+}
+
+export interface AIBuilderMessage {
+  id: string;
+  role: 'admin' | 'assistant' | 'system';
+  content: string;
+  createdAt: string;
+  actorName?: string;
+  proposal?: AIBuilderProposal;
+  error?: string;
+}
+
+export interface AppVersionSnapshotData {
+  settings: {
+    restaurantName: string;
+    appName: string;
+    location: string;
+    phone: string;
+    logoDataUrl: string;
+    themeId: string;
+    customPrimary: string;
+    customAccentStart: string;
+    customAccentEnd: string;
+    darkMode: boolean;
+    receiptHeader: string;
+    receiptFooter: string;
+    delayedOrderMinutes: number;
+    soundAlerts: boolean;
+    autoPrintReceipt: boolean;
+    taxRate?: number;
+  };
+  businessRules?: import('../lib/businessRules').BusinessRulesConfig;
+  customModules: CustomDashboardModule[];
+  navigationOverrides: NavigationOverrides;
+  categories: MenuCategory[];
+  menu: MenuItem[];
+  staffPermissionsById: Record<string, StaffPermissions>;
+}
+
+export interface AppVersionSnapshot {
+  id: string;
+  version: string;
+  label: string;
+  source: 'ai_builder' | 'update_center' | 'manual_backup';
+  summary: string;
+  createdAt: string;
+  createdBy: string;
+  snapshotData: AppVersionSnapshotData;
+}
+
+export interface AppUpdateEntry {
+  id: string;
+  version: string;
+  title: string;
+  releasedAt: string;
+  summary: string;
+  highlights: string[];
+  kind: 'feature' | 'security' | 'performance';
+  applyPatch?: {
+    customModules?: CustomDashboardModule[];
+    delayedOrderMinutes?: number;
+    soundAlerts?: boolean;
+    businessRules?: Partial<import('../lib/businessRules').BusinessRulesConfig>;
+  };
+}
+
+// ---------- Live Update & Automated Deployment Pipeline Types ----------
+
+export type DeploymentStatus = 'Pending' | 'Testing' | 'Deploying' | 'Published' | 'Failed';
+
+export interface DeploymentStepLog {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface DeploymentRecord {
+  id: string;
+  version: string;
+  previousVersion: string;
+  status: DeploymentStatus;
+  summary: string;
+  source: 'ai_builder' | 'update_center' | 'rollback';
+  triggeredBy: string;
+  startedAt: string;
+  completedAt?: string;
+  testChecks: DeploymentStepLog[];
+  errorMessage?: string;
+  changesCount: number;
+  touchesFinancialData: boolean;
+  backupSnapshotId?: string;
+}
+
+export interface LiveReleaseBundle {
+  version: string;
+  publishedAt: string;
+  publishedBy: string;
+  summary: string;
+  businessRules: import('../lib/businessRules').BusinessRulesConfig;
+  deploymentId?: string;
 }

@@ -28,6 +28,7 @@ import {
   downloadReceiptPdf,
   getPaperDimensionsMm,
 } from '../../lib/receiptExport';
+import { processUploadedImageFile } from '../../lib/mediaStorage';
 import {
   detectPrinterAvailability,
   executeReceiptPrint,
@@ -169,19 +170,18 @@ export const ReceiptDesignModule: React.FC = () => {
     );
   }
 
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 350000) {
-      showToast('Please upload a logo image under 350 KB.', 'error');
-      return;
+    try {
+      const processed = await processUploadedImageFile(file, { maxWidth: 1024, maxHeight: 1024, quality: 0.9 });
+      updateSettings({ logoDataUrl: processed.thumbnailUrl });
+      showToast('Receipt logo optimized & updated', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not upload receipt logo.', 'error');
+    } finally {
+      e.target.value = '';
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      updateSettings({ logoDataUrl: String(reader.result || '') });
-      showToast('Receipt logo updated', 'success');
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleSelectDefault = (tpl: ReceiptTemplateId) => {
@@ -401,7 +401,7 @@ export const ReceiptDesignModule: React.FC = () => {
               )}
               <label className="btn-pos-gradient px-3.5 py-2 rounded-xl font-bold inline-flex items-center gap-1.5 cursor-pointer">
                 <Upload className="w-3.5 h-3.5" /> Upload Logo
-                <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
+                <input type="file" accept=".jpg,.jpeg,.png,.webp,.svg,image/jpeg,image/png,image/webp,image/svg+xml" onChange={handleLogoUpload} className="hidden" />
               </label>
               {settings.logoDataUrl && (
                 <button

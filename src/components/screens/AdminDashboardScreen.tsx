@@ -4,13 +4,17 @@ import {
   BookOpen,
   CalendarClock,
   CreditCard,
+  DownloadCloud,
+  FileText,
   Globe2,
+  Image as ImageIcon,
   LayoutDashboard,
   LayoutGrid,
   Package,
   Plus,
   Receipt,
   Settings,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -20,6 +24,7 @@ import { usePOS } from '../../context/POSContext';
 import {
   DEFAULT_ROLE_PERMISSIONS,
   formatMoney,
+  Customer,
   MenuItem,
   StaffMember,
   StaffRole,
@@ -28,25 +33,37 @@ import {
 import { ReportsModule } from '../admin/ReportsModule';
 import { SettingsModule } from '../admin/SettingsModule';
 import { LanguageSettingsModule } from '../admin/LanguageSettingsModule';
+import { MediaManagerModule } from '../admin/MediaManagerModule';
+import { AIAppBuilderModule } from '../admin/AIAppBuilderModule';
+import { UpdateCenterModule } from '../admin/UpdateCenterModule';
 import { TableManagementScreen } from './TableManagementScreen';
+import { CustomerCreditReportsScreen } from './CustomerCreditReportsScreen';
+import { RecordCreditPaymentModal } from '../common/RecordCreditPaymentModal';
+import { computeCustomerCreditSummary } from '../../lib/creditReports';
+import { processUploadedImageFile } from '../../lib/mediaStorage';
 
 type AdminTab =
   | 'overview'
   | 'tables'
   | 'staff'
   | 'menu'
+  | 'media'
   | 'inventory'
   | 'customers'
+  | 'credit_reports'
   | 'reservations'
   | 'expenses'
   | 'reports'
   | 'languages'
+  | 'ai_builder'
+  | 'update_center'
   | 'settings';
 
 export const AdminDashboardScreen: React.FC = () => {
   const {
     state,
     currentStaff,
+    navigate,
     upsertStaff,
     deleteStaff,
     upsertCategory,
@@ -56,16 +73,48 @@ export const AdminDashboardScreen: React.FC = () => {
     recordWastage,
     recordPurchase,
     upsertCustomer,
-    recordCustomerPayment,
     upsertReservation,
     updateReservationStatus,
     addExpense,
     deleteExpense,
+    upsertMediaAsset,
     showToast,
   } = usePOS();
   const { settings, staff, categories, menu, inventory, suppliers, customers, reservations, expenses, orders, tables } = state;
 
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const [tab, setTabState] = useState<AdminTab>(() => {
+    try {
+      const saved = localStorage.getItem('my_restaurant_pos_admin_tab_v1') as AdminTab | null;
+      const valid: AdminTab[] = [
+        'overview',
+        'tables',
+        'staff',
+        'menu',
+        'media',
+        'inventory',
+        'customers',
+        'credit_reports',
+        'reservations',
+        'expenses',
+        'reports',
+        'languages',
+        'ai_builder',
+        'update_center',
+        'settings',
+      ];
+      return saved && valid.includes(saved) ? saved : 'overview';
+    } catch {
+      return 'overview';
+    }
+  });
+  const setTab = (next: AdminTab) => {
+    setTabState(next);
+    try {
+      localStorage.setItem('my_restaurant_pos_admin_tab_v1', next);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   // Staff form state
   const [newStaffName, setNewStaffName] = useState('');
@@ -90,7 +139,8 @@ export const AdminDashboardScreen: React.FC = () => {
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [custLimit, setCustLimit] = useState('300');
-  const [custPayAmount, setCustPayAmount] = useState('');
+  const [payingCustomer, setPayingCustomer] = useState<Customer | null>(null);
+  const [statementCustomerId, setStatementCustomerId] = useState<string | null>(null);
 
   // Reservation form
   const [resName, setResName] = useState('');
@@ -113,25 +163,50 @@ export const AdminDashboardScreen: React.FC = () => {
     { id: 'tables', label: 'Tables', icon: LayoutGrid },
     { id: 'staff', label: 'Staff & Roles', icon: Users },
     { id: 'menu', label: 'Menu', icon: BookOpen },
+    { id: 'media', label: 'Media Manager', icon: ImageIcon },
     { id: 'inventory', label: 'Inventory', icon: Package },
     { id: 'customers', label: 'Customers & Credit', icon: UserCheck },
+    { id: 'credit_reports', label: 'Credit Reports', icon: FileText },
     { id: 'reservations', label: 'Reservations', icon: CalendarClock },
     { id: 'expenses', label: 'Expenses', icon: Receipt },
     { id: 'reports', label: 'Reports & Accounting', icon: BarChart3 },
     ...(isAdmin ? [{ id: 'languages' as AdminTab, label: 'Language Settings', icon: Globe2 }] : []),
+    ...(isAdmin ? [{ id: 'ai_builder' as AdminTab, label: 'AI Builder', icon: Sparkles }] : []),
+    ...(isAdmin ? [{ id: 'update_center' as AdminTab, label: 'Update Center', icon: DownloadCloud }] : []),
     { id: 'settings', label: 'Settings & Theme', icon: Settings },
   ];
 
-  const handleMenuPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleMenuPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 400000) {
-      showToast('Please select an image smaller than 400 KB.', 'error');
-      return;
+    try {
+      const processed = await processUploadedImageFile(file, { maxWidth: 1600, maxHeight: 1600, quality: 0.88 });
+      const now = new Date().toISOString();
+      await upsertMediaAsset(
+        {
+          id: `med-menu-${Date.now()}`,
+          name: file.name,
+          mimeType: processed.mimeType,
+          category: 'menu',
+          originalSize: processed.originalSize,
+          optimizedSize: processed.optimizedSize,
+          width: processed.width,
+          height: processed.height,
+          chunkCount: 1,
+          thumbnailUrl: processed.thumbnailUrl,
+          uploadedBy: currentStaff?.name || 'Admin',
+          createdAt: now,
+          updatedAt: now,
+        },
+        processed.dataUrl
+      );
+      setItemForm((prev) => ({ ...prev, imageUrl: processed.thumbnailUrl }));
+      showToast('Photo optimized & added to Media Library', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not process image.', 'error');
+    } finally {
+      e.target.value = '';
     }
-    const reader = new FileReader();
-    reader.onload = () => setItemForm((prev) => ({ ...prev, imageUrl: String(reader.result || '') }));
-    reader.readAsDataURL(file);
   };
 
   const paidRevenue = orders.filter((o) => o.status === 'paid').reduce((s, o) => s + o.total, 0);
@@ -195,6 +270,39 @@ export const AdminDashboardScreen: React.FC = () => {
                 </div>
               </div>
             </div>
+            {state.customModules.some((m) => m.target === 'admin') && (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                {state.customModules
+                  .filter((m) => m.target === 'admin')
+                  .map((mod) => (
+                    <div
+                      key={mod.id}
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] p-5 space-y-2"
+                      style={{ borderTopWidth: 3, borderTopColor: mod.accentColor || '#2563EB' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-display font-bold text-sm">{mod.title}</div>
+                        <span className="text-[10px] uppercase font-bold text-slate-400">
+                          {mod.kind.replace('_', ' ')}
+                        </span>
+                      </div>
+                      {mod.valueText && (
+                        <div className="font-mono-num text-xl font-extrabold">{mod.valueText}</div>
+                      )}
+                      <p className="text-xs text-slate-500">{mod.description}</p>
+                      {mod.actionScreen && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(mod.actionScreen!)}
+                          className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                        >
+                          Open Screen →
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            )}
             <ReportsModule />
           </div>
         )}
@@ -355,7 +463,7 @@ export const AdminDashboardScreen: React.FC = () => {
                 <input value={itemForm.description} onChange={(e) => setItemForm({ ...itemForm, description: e.target.value })} placeholder="Short description..." className="flex-1 min-w-[200px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900" />
                 <label className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
                   <Upload className="w-3.5 h-3.5" /> Photo
-                  <input type="file" accept="image/*" onChange={handleMenuPhotoUpload} className="hidden" />
+                  <input type="file" accept=".jpg,.jpeg,.png,.webp,.svg,image/jpeg,image/png,image/webp,image/svg+xml" onChange={handleMenuPhotoUpload} className="hidden" />
                 </label>
                 <button
                   type="button"
@@ -522,7 +630,19 @@ export const AdminDashboardScreen: React.FC = () => {
 
         {tab === 'customers' && (
           <div className="space-y-6">
-            <h1 className="font-display text-2xl font-bold">Customers & Credit Accounts</h1>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h1 className="font-display text-2xl font-bold">Customers & Credit Accounts</h1>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatementCustomerId(null);
+                  setTab('credit_reports');
+                }}
+                className="px-4 py-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" /> Open Full Credit Reports
+              </button>
+            </div>
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] p-5 flex flex-wrap gap-3 text-xs">
               <input value={custName} onChange={(e) => setCustName(e.target.value)} placeholder="Customer full name" className="flex-1 min-w-[160px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900" />
               <input value={custPhone} onChange={(e) => setCustPhone(e.target.value)} placeholder="Phone" className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900" />
@@ -555,45 +675,87 @@ export const AdminDashboardScreen: React.FC = () => {
               </button>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {customers.map((c) => (
-                <div key={c.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] p-5 space-y-3 text-xs">
-                  <div className="flex justify-between">
-                    <div>
-                      <div className="font-bold text-base">{c.name}</div>
-                      <div className="text-slate-500">{c.phone}</div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-slate-500">Outstanding</div>
-                      <div className="font-mono-num text-lg font-bold text-amber-500">
-                        {formatMoney(c.balance, settings.currency, settings.exchangeRate)}
+              {customers.map((c) => {
+                const summary = computeCustomerCreditSummary(c, orders);
+                const statusCls =
+                  summary.status === 'paid'
+                    ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70'
+                    : summary.status === 'partial'
+                    ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800/70'
+                    : 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800/70';
+                const statusLabel =
+                  summary.status === 'paid' ? 'Paid' : summary.status === 'partial' ? 'Partially Paid' : 'Unpaid';
+                return (
+                  <div key={c.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] p-5 space-y-3 text-xs">
+                    <div className="flex justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-base">{c.name}</span>
+                          <span className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${statusCls}`}>
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="text-slate-500 mt-0.5">{c.phone}</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-slate-500">Outstanding</div>
+                        <div className="font-mono-num text-lg font-bold text-amber-500">
+                          {formatMoney(summary.remainingBalance, settings.currency, settings.exchangeRate)}
+                        </div>
                       </div>
                     </div>
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <div>
+                        <div className="text-[11px] text-slate-500">Original Credit</div>
+                        <div className="font-mono-num font-semibold">{formatMoney(summary.originalCredit, settings.currency, settings.exchangeRate)}</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Total Paid</div>
+                        <div className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">{formatMoney(summary.totalPaid, settings.currency, settings.exchangeRate)}</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500">Credit Limit</div>
+                        <div className="font-mono-num font-semibold">{formatMoney(c.creditLimit, settings.currency, settings.exchangeRate)}</div>
+                      </div>
+                    </div>
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStatementCustomerId(c.id);
+                          setTab('credit_reports');
+                        }}
+                        className="flex-1 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer inline-flex items-center justify-center gap-1.5"
+                      >
+                        <FileText className="w-3.5 h-3.5" /> Statement
+                      </button>
+                      <button
+                        type="button"
+                        disabled={summary.remainingBalance <= 0}
+                        onClick={() => setPayingCustomer(c)}
+                        className="flex-1 btn-pos-gradient py-2 rounded-xl font-bold cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                      >
+                        <CreditCard className="w-3.5 h-3.5" /> Collect Payment
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex gap-2">
-                    <input
-                      type="number"
-                      placeholder="Payment amount ($)"
-                      value={custPayAmount}
-                      onChange={(e) => setCustPayAmount(e.target.value)}
-                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono-num"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const amt = Number(custPayAmount) || 0;
-                        if (amt <= 0) return;
-                        recordCustomerPayment(c.id, amt, 'Account settlement');
-                        setCustPayAmount('');
-                      }}
-                      className="btn-pos-gradient px-4 rounded-xl font-bold cursor-pointer inline-flex items-center gap-1"
-                    >
-                      <CreditCard className="w-3.5 h-3.5" /> Pay
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
+            {payingCustomer && (
+              <RecordCreditPaymentModal
+                customer={payingCustomer}
+                onClose={() => setPayingCustomer(null)}
+              />
+            )}
           </div>
+        )}
+
+        {tab === 'credit_reports' && (
+          <CustomerCreditReportsScreen
+            key={statementCustomerId || 'all'}
+            initialCustomerId={statementCustomerId}
+          />
         )}
 
         {tab === 'reservations' && (
@@ -736,8 +898,18 @@ export const AdminDashboardScreen: React.FC = () => {
         )}
 
         {tab === 'tables' && <div className="-m-4 sm:-m-6"><TableManagementScreen /></div>}
-        {tab === 'reports' && <ReportsModule />}
+        {tab === 'reports' && (
+          <ReportsModule
+            onOpenCreditReports={() => {
+              setStatementCustomerId(null);
+              setTab('credit_reports');
+            }}
+          />
+        )}
+        {tab === 'media' && <MediaManagerModule />}
         {tab === 'languages' && isAdmin && <LanguageSettingsModule />}
+        {tab === 'ai_builder' && <AIAppBuilderModule />}
+        {tab === 'update_center' && <UpdateCenterModule />}
         {tab === 'settings' && <SettingsModule />}
       </div>
     </div>

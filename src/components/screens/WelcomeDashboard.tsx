@@ -133,6 +133,34 @@ export const WelcomeDashboard: React.FC = () => {
           </div>
         </div>
 
+        {state.customModules.some((m) => m.target === 'welcome') && (
+          <div className="space-y-2 text-left">
+            {state.customModules
+              .filter((m) => m.target === 'welcome')
+              .slice(0, 2)
+              .map((mod) => (
+                <div
+                  key={mod.id}
+                  className="rounded-2xl border border-white/15 bg-white/[0.06] px-4 py-3 text-xs flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-white truncate">{mod.title}</div>
+                    <div className="text-[11px] text-indigo-200/85 truncate">{mod.description}</div>
+                  </div>
+                  {mod.actionScreen && (
+                    <button
+                      type="button"
+                      onClick={() => navigate(mod.actionScreen!)}
+                      className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold shrink-0 cursor-pointer"
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+              ))}
+          </div>
+        )}
+
         {/* 7. Large Purple Gradient Primary Action Button */}
         <button
           type="button"
