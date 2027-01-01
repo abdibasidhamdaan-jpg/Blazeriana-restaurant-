@@ -55,6 +55,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'HG',
     role: 'admin',
     title: 'General Admin',
+    phone: '+252 63 400 1001',
     pinHash: hashPinSync('2288'),
     avatarColor: 'from-violet-600 to-indigo-600',
     active: true,
@@ -68,6 +69,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'AH',
     role: 'manager',
     title: 'Floor Manager',
+    phone: '+252 63 400 1002',
     pinHash: hashPinSync('1111'),
     avatarColor: 'from-blue-600 to-cyan-600',
     active: true,
@@ -81,6 +83,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'YA',
     role: 'cashier',
     title: 'Lead Cashier',
+    phone: '+252 63 400 1003',
     pinHash: hashPinSync('2222'),
     avatarColor: 'from-emerald-600 to-teal-600',
     active: true,
@@ -94,8 +97,9 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'AO',
     role: 'waiter',
     title: 'Senior Waiter',
+    phone: '+252 63 411 2201',
     pinHash: hashPinSync('3333'),
-    avatarColor: 'from-sky-500 to-blue-600',
+    avatarColor: 'from-indigo-500 to-purple-600',
     active: true,
     online: true,
     lastActiveAt: nowIso(),
@@ -107,8 +111,65 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'FJ',
     role: 'waiter',
     title: 'Server · Terrace',
+    phone: '+252 63 411 2202',
     pinHash: hashPinSync('4444'),
-    avatarColor: 'from-indigo-500 to-purple-600',
+    avatarColor: 'from-emerald-500 to-green-600',
+    active: true,
+    online: true,
+    lastActiveAt: nowIso(),
+    permissions: DEFAULT_ROLE_PERMISSIONS.waiter,
+  },
+  {
+    id: 'st-w3',
+    name: 'Hassan Mohamed',
+    initials: 'HM',
+    role: 'waiter',
+    title: 'Server · Main Hall',
+    phone: '+252 63 411 2203',
+    pinHash: hashPinSync('3434'),
+    avatarColor: 'from-orange-500 to-amber-600',
+    active: true,
+    online: true,
+    lastActiveAt: nowIso(),
+    permissions: DEFAULT_ROLE_PERMISSIONS.waiter,
+  },
+  {
+    id: 'st-w4',
+    name: 'Nimco Ahmed',
+    initials: 'NA',
+    role: 'waiter',
+    title: 'Server · Family Section',
+    phone: '+252 63 411 2204',
+    pinHash: hashPinSync('3535'),
+    avatarColor: 'from-rose-500 to-red-600',
+    active: true,
+    online: true,
+    lastActiveAt: nowIso(),
+    permissions: DEFAULT_ROLE_PERMISSIONS.waiter,
+  },
+  {
+    id: 'st-w5',
+    name: 'Guuleed Farah',
+    initials: 'GF',
+    role: 'waiter',
+    title: 'Server · VIP Lounge',
+    phone: '+252 63 411 2205',
+    pinHash: hashPinSync('3636'),
+    avatarColor: 'from-sky-500 to-blue-600',
+    active: true,
+    online: false,
+    lastActiveAt: hoursAgo(1),
+    permissions: DEFAULT_ROLE_PERMISSIONS.waiter,
+  },
+  {
+    id: 'st-w6',
+    name: 'Ikraan Isse',
+    initials: 'II',
+    role: 'waiter',
+    title: 'Server · Outdoor Garden',
+    phone: '+252 63 411 2206',
+    pinHash: hashPinSync('3737'),
+    avatarColor: 'from-amber-700 to-stone-700',
     active: true,
     online: true,
     lastActiveAt: nowIso(),
@@ -120,6 +181,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'CM',
     role: 'kitchen',
     title: 'Head Chef',
+    phone: '+252 63 400 1006',
     pinHash: hashPinSync('5555'),
     avatarColor: 'from-amber-500 to-orange-600',
     active: true,
@@ -133,6 +195,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'HF',
     role: 'barista',
     title: 'Lead Barista',
+    phone: '+252 63 400 1007',
     pinHash: hashPinSync('6666'),
     avatarColor: 'from-rose-500 to-pink-600',
     active: true,
@@ -146,6 +209,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'KW',
     role: 'inventory',
     title: 'Inventory Manager',
+    phone: '+252 63 400 1008',
     pinHash: hashPinSync('7777'),
     avatarColor: 'from-slate-600 to-slate-800',
     active: true,
@@ -159,6 +223,7 @@ export const INITIAL_STAFF: StaffMember[] = [
     initials: 'SN',
     role: 'accountant',
     title: 'Accountant',
+    phone: '+252 63 400 1009',
     pinHash: hashPinSync('7070'),
     avatarColor: 'from-cyan-600 to-blue-700',
     active: true,
@@ -384,20 +449,46 @@ export const INITIAL_MENU: MenuItem[] = [
   },
 ];
 
-export const INITIAL_TABLES: RestaurantTable[] = [
-  { id: 't-1', number: 'T-01', section: 'Indoor', seats: 4, status: 'occupied', assignedWaiterId: 'st-w1', assignedWaiterName: 'Abdi Omar', currentOrderId: 'ord-101', mergedWith: [], openedAt: minsAgo(24) },
-  { id: 't-2', number: 'T-02', section: 'Indoor', seats: 2, status: 'available', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-3', number: 'T-03', section: 'Indoor', seats: 6, status: 'occupied', assignedWaiterId: 'st-w1', assignedWaiterName: 'Abdi Omar', currentOrderId: 'ord-102', mergedWith: [], openedAt: minsAgo(19) },
-  { id: 't-4', number: 'T-04', section: 'Indoor', seats: 4, status: 'reserved', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null, notes: 'Reserved 8:00 PM · Dr. Farah' },
-  { id: 't-5', number: 'T-05', section: 'Indoor', seats: 4, status: 'cleaning', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-6', number: 'T-06', section: 'Indoor', seats: 8, status: 'available', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-7', number: 'TR-01', section: 'Terrace', seats: 4, status: 'occupied', assignedWaiterId: 'st-w2', assignedWaiterName: 'Fadumo Jama', currentOrderId: 'ord-103', mergedWith: [], openedAt: minsAgo(9) },
-  { id: 't-8', number: 'TR-02', section: 'Terrace', seats: 2, status: 'available', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-9', number: 'TR-03', section: 'Terrace', seats: 4, status: 'reserved', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-10', number: 'GD-01', section: 'Garden', seats: 6, status: 'available', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-11', number: 'GD-02', section: 'Garden', seats: 6, status: 'available', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-  { id: 't-12', number: 'GD-03', section: 'Garden', seats: 10, status: 'available', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null },
-];
+function buildSeed99Tables(): RestaurantTable[] {
+  const tables: RestaurantTable[] = [];
+  for (let i = 1; i <= 99; i += 1) {
+    const num = `T-${String(i).padStart(2, '0')}`;
+    const section =
+      i <= 40 ? 'Indoor' : i <= 60 ? 'Terrace' : i <= 75 ? 'Garden' : i <= 87 ? 'Private' : 'VIP Lounge';
+    const isVip = section === 'VIP Lounge';
+    const seats = isVip ? 8 : section === 'Garden' ? 6 : i === 2 || i === 8 ? 2 : i === 3 || i === 6 ? 6 : 4;
+    if (i === 1) {
+      tables.push({ id: 't-1', number: num, section: 'Indoor', seats: 4, status: 'occupied', assignedWaiterId: 'st-w1', assignedWaiterName: 'Abdi Omar', currentOrderId: 'ord-101', mergedWith: [], openedAt: minsAgo(24), shape: 'square', size: 'md' });
+    } else if (i === 3) {
+      tables.push({ id: 't-3', number: num, section: 'Indoor', seats: 6, status: 'occupied', assignedWaiterId: 'st-w1', assignedWaiterName: 'Abdi Omar', currentOrderId: 'ord-102', mergedWith: [], openedAt: minsAgo(19), shape: 'square', size: 'md' });
+    } else if (i === 4) {
+      tables.push({ id: 't-4', number: num, section: 'Indoor', seats: 4, status: 'reserved', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null, notes: 'Reserved 8:00 PM · Dr. Farah', shape: 'square', size: 'md' });
+    } else if (i === 5) {
+      tables.push({ id: 't-5', number: num, section: 'Indoor', seats: 4, status: 'cleaning', assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, mergedWith: [], openedAt: null, shape: 'square', size: 'md' });
+    } else if (i === 7) {
+      tables.push({ id: 't-7', number: num, section: 'Indoor', seats: 4, status: 'occupied', assignedWaiterId: 'st-w2', assignedWaiterName: 'Fadumo Jama', currentOrderId: 'ord-103', mergedWith: [], openedAt: minsAgo(9), shape: 'round', size: 'md' });
+    } else {
+      tables.push({
+        id: `t-${i}`,
+        number: num,
+        section,
+        seats,
+        status: isVip ? 'vip' : 'available',
+        assignedWaiterId: null,
+        assignedWaiterName: null,
+        currentOrderId: null,
+        mergedWith: [],
+        openedAt: null,
+        shape: isVip ? 'vip' : section === 'Terrace' ? 'round' : 'square',
+        size: 'md',
+        isVip,
+      });
+    }
+  }
+  return tables;
+}
+
+export const INITIAL_TABLES: RestaurantTable[] = buildSeed99Tables();
 
 export const INITIAL_SHIFTS: CashierShift[] = [
   {

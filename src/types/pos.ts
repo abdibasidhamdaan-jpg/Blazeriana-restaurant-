@@ -27,7 +27,94 @@ export type StaffRole =
 export type Station = 'kitchen' | 'barista' | 'bakery';
 export const DEFAULT_TABLE_SECTIONS = ['Indoor', 'Terrace', 'Garden', 'Private', 'VIP Lounge'] as const;
 export type TableSection = string;
-export type TableStatus = 'available' | 'occupied' | 'reserved' | 'cleaning';
+export type TableStatus =
+  | 'available'
+  | 'occupied'
+  | 'reserved'
+  | 'waiting_payment'
+  | 'cleaning'
+  | 'out_of_service'
+  | 'vip';
+export type TableShape = 'round' | 'square' | 'rectangular' | 'vip';
+export type TableSize = 'sm' | 'md' | 'lg' | 'xl';
+export type TableViewMode = 'grid' | 'floor2d' | 'floor3d';
+export type TableThemeId =
+  | 'premium_blue'
+  | 'dark_luxury'
+  | 'modern_green'
+  | 'gold_luxury'
+  | 'light_modern'
+  | 'custom';
+
+export interface TableCustomTheme {
+  canvasBg: string;
+  canvasGrid: string;
+  cardBg: string;
+  cardText: string;
+  accent: string;
+  isDark: boolean;
+}
+
+export type TableGridColumns = 6 | 7 | 8;
+
+export type TableDisplayStatus =
+  | 'available'
+  | 'occupied'
+  | 'pending'
+  | 'preparing'
+  | 'ready'
+  | 'served'
+  | 'waiting_payment'
+  | 'paid'
+  | 'reserved'
+  | 'cleaning'
+  | 'out_of_service'
+  | 'vip';
+
+export interface TableDraftCart {
+  tableId: string;
+  items: OrderItem[];
+  notes: string;
+  discountInput: string;
+  customerId: string;
+  submissionKey: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface TableLayoutConfig {
+  themeId: TableThemeId;
+  viewMode: TableViewMode;
+  gridColumns?: TableGridColumns;
+  snapToGrid: boolean;
+  gridSize: number;
+  showChairs: boolean;
+  showLiveBill: boolean;
+  statusColors: Record<TableStatus, string>;
+  customTheme?: TableCustomTheme;
+}
+
+export interface TableLayoutTemplate {
+  id: string;
+  name: string;
+  createdAt: string;
+  createdBy: string;
+  layoutConfig: TableLayoutConfig;
+  tables: Array<{
+    id: string;
+    section: string;
+    shape?: TableShape;
+    size?: TableSize;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    rotation?: number;
+    customColor?: string;
+    isVip?: boolean;
+    seats?: number;
+  }>;
+}
 export type OrderType = 'dine-in' | 'takeaway' | 'delivery';
 export type OrderStatus =
   | 'pending'
@@ -72,12 +159,14 @@ export interface StaffMember {
   initials: string;
   role: StaffRole;
   title: string;
+  phone?: string;
   pinHash: string;
   avatarColor: string;
   photoUrl?: string;
   active: boolean;
   online: boolean;
   lastActiveAt: string;
+  updatedAt?: string;
   permissions: StaffPermissions;
 }
 
@@ -94,7 +183,20 @@ export interface RestaurantTable {
   mergedWith: string[];
   openedAt: string | null;
   notes?: string;
+  disabled?: boolean;
   updatedAt?: string;
+  // Advanced Table Design & Positioning
+  shape?: TableShape;
+  size?: TableSize;
+  customColor?: string;
+  iconUrl?: string;
+  isVip?: boolean;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  rotation?: number;
+  seatingStyle?: 'standard' | 'booth' | 'lounge' | 'bar';
 }
 
 export interface MenuCategory {
@@ -556,6 +658,13 @@ export interface RestaurantSettings {
   location: string;
   phone: string;
   logoDataUrl: string;
+  logoStoragePath?: string;
+  logoMimeType?: string;
+  logoSizeBytes?: number;
+  logoOriginalName?: string;
+  logoUpdatedAt?: string;
+  logoRemovedAt?: string;
+  maxLogoSizeMb?: number;
   currency: CurrencyCode;
   exchangeRate: number; // 1 USD -> SLSH/SOS
   taxRate: number; // %
@@ -575,6 +684,30 @@ export interface RestaurantSettings {
   delayedOrderMinutes: number;
   centralPinHash: string;
   viewPrintPinHash: string;
+  tables99Initialized?: boolean;
+  appSharing?: {
+    customOfficialUrl?: string;
+    verifiedProductionUrl?: string;
+    verifiedAt?: string;
+    disabledLinks: string[];
+    whatsappTemplate: string;
+    updatedAt?: string;
+    updatedBy?: string;
+    qrAccess?: {
+      qrId: string;
+      version: number;
+      accessToken: string;
+      mode: 'permanent' | 'protected';
+      targetLinkId: string;
+      title: string;
+      subtitle: string;
+      foregroundColor: string;
+      includeLogo: boolean;
+      invalidateOldTokens: boolean;
+      generatedAt: string;
+      generatedBy: string;
+    };
+  };
 }
 
 export const THEME_PRESETS: ThemePreset[] = [

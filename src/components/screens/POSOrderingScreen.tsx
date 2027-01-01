@@ -7,6 +7,7 @@ import {
   Flame,
   Minus,
   Plus,
+  Save,
   Search,
   Send,
   ShoppingCart,
@@ -34,20 +35,78 @@ export const POSOrderingScreen: React.FC = () => {
     openShift,
     createOrder,
     appendItemsToOrder,
+    saveTableDraftCart,
+    clearTableDraftCart,
     navigate,
     showToast,
   } = usePOS();
-  const { settings, categories, menu, tables, orders, customers, businessRules } = state;
+  const { settings, categories, menu, tables, orders, customers, businessRules, tableDrafts } = state;
 
   const [initialDraft] = useState(() => loadDraftCart());
   const [orderType, setOrderType] = useState<OrderType>(() => initialDraft?.orderType || 'dine-in');
   const [activeCat, setActiveCat] = useState<string>('all');
   const [search, setSearch] = useState('');
-  const [cart, setCart] = useState<OrderItem[]>(() => initialDraft?.cart || []);
-  const [orderNotes, setOrderNotes] = useState(() => initialDraft?.orderNotes || '');
-  const [discountInput, setDiscountInput] = useState(() => initialDraft?.discountInput || '');
+  const [cart, setCart] = useState<OrderItem[]>(() => {
+    if ((initialDraft?.orderType || 'dine-in') === 'dine-in' && selectedTableId) {
+      return tableDrafts?.[selectedTableId]?.items || [];
+    }
+    return initialDraft?.cart || [];
+  });
+  const [orderNotes, setOrderNotes] = useState(() => {
+    if ((initialDraft?.orderType || 'dine-in') === 'dine-in' && selectedTableId) {
+      return tableDrafts?.[selectedTableId]?.notes || '';
+    }
+    return initialDraft?.orderNotes || '';
+  });
+  const [discountInput, setDiscountInput] = useState(() => {
+    if ((initialDraft?.orderType || 'dine-in') === 'dine-in' && selectedTableId) {
+      return tableDrafts?.[selectedTableId]?.discountInput || '';
+    }
+    return initialDraft?.discountInput || '';
+  });
   const [deliveryAddress, setDeliveryAddress] = useState(() => initialDraft?.deliveryAddress || '');
-  const [customerId, setCustomerId] = useState(() => initialDraft?.customerId || '');
+  const [customerId, setCustomerId] = useState(() => {
+    if ((initialDraft?.orderType || 'dine-in') === 'dine-in' && selectedTableId) {
+      return tableDrafts?.[selectedTableId]?.customerId || '';
+    }
+    return initialDraft?.customerId || '';
+  });
+  const [submissionKey, setSubmissionKey] = useState(() => {
+    if ((initialDraft?.orderType || 'dine-in') === 'dine-in' && selectedTableId) {
+      return (
+        tableDrafts?.[selectedTableId]?.submissionKey ||
+        `draft-${selectedTableId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      );
+    }
+    return `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  });
+  const [loadedTableId, setLoadedTableId] = useState<string | null>(() =>
+    (initialDraft?.orderType || 'dine-in') === 'dine-in' ? selectedTableId : null
+  );
+
+  // Isolate cart when switching dine-in tables so orders never mix between tables
+  useEffect(() => {
+    if (orderType !== 'dine-in') return;
+    if (loadedTableId === selectedTableId) return;
+    if (selectedTableId) {
+      const existing = tableDrafts?.[selectedTableId];
+      setCart(existing?.items || []);
+      setOrderNotes(existing?.notes || '');
+      setDiscountInput(existing?.discountInput || '');
+      setCustomerId(existing?.customerId || '');
+      setSubmissionKey(
+        existing?.submissionKey ||
+          `draft-${selectedTableId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      );
+    } else {
+      setCart([]);
+      setOrderNotes('');
+      setDiscountInput('');
+      setCustomerId('');
+      setSubmissionKey(`ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    }
+    setLoadedTableId(selectedTableId);
+  }, [orderType, selectedTableId, loadedTableId, tableDrafts]);
 
   useEffect(() => {
     saveDraftCart({
@@ -60,7 +119,26 @@ export const POSOrderingScreen: React.FC = () => {
       selectedTableId,
       updatedAt: Date.now(),
     });
-  }, [orderType, cart, orderNotes, discountInput, deliveryAddress, customerId, selectedTableId]);
+    if (orderType === 'dine-in' && selectedTableId && loadedTableId === selectedTableId) {
+      const existing = tableDrafts?.[selectedTableId];
+      const sameItems =
+        JSON.stringify(existing?.items || []) === JSON.stringify(cart);
+      const sameMeta =
+        (existing?.notes || '') === orderNotes &&
+        (existing?.discountInput || '') === discountInput &&
+        (existing?.customerId || '') === customerId &&
+        (existing?.submissionKey || '') === submissionKey;
+      if (!sameItems || !sameMeta) {
+        saveTableDraftCart(selectedTableId, {
+          items: cart,
+          notes: orderNotes,
+          discountInput,
+          customerId,
+          submissionKey,
+        });
+      }
+    }
+  }, [orderType, cart, orderNotes, discountInput, deliveryAddress, customerId, selectedTableId, loadedTableId, submissionKey, saveTableDraftCart, tableDrafts]);
   const [customizeItem, setCustomizeItem] = useState<MenuItem | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<ProductVariant | null>(null);
   const [selectedMods, setSelectedMods] = useState<string[]>([]);
@@ -214,7 +292,7 @@ export const POSOrderingScreen: React.FC = () => {
           items: cart,
           notes: orderNotes,
           discount,
-          idempotencyKey: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          idempotencyKey: submissionKey || `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         });
       }
 
@@ -227,11 +305,15 @@ export const POSOrderingScreen: React.FC = () => {
 
       // Confirmed saved & sent: clear only the temporary composer state (never clear orders/tables)
       clearDraftCart();
+      if (orderType === 'dine-in' && selectedTableId) {
+        clearTableDraftCart(selectedTableId);
+      }
       setCart([]);
       setOrderNotes('');
       setDiscountInput('');
       setDeliveryAddress('');
       setCustomerId('');
+      setSubmissionKey(`ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
       setSubmitError('');
 
       // Automatically return to General Tables after confirmed table order submission
@@ -254,10 +336,39 @@ export const POSOrderingScreen: React.FC = () => {
     return <ChefHat className="w-3.5 h-3.5 text-blue-400" />;
   };
 
+  const handleSaveDraftExplicit = () => {
+    if (orderType === 'dine-in' && !selectedTableId) {
+      showToast('Select a table first to save this draft order.', 'error');
+      return;
+    }
+    if (orderType === 'dine-in' && selectedTableId) {
+      saveTableDraftCart(selectedTableId, {
+        items: cart,
+        notes: orderNotes,
+        discountInput,
+        customerId,
+        submissionKey,
+      });
+      showToast(`Draft saved for ${selectedTable?.number || 'table'}.`, 'success');
+    } else {
+      saveDraftCart({
+        orderType,
+        cart,
+        orderNotes,
+        discountInput,
+        deliveryAddress,
+        customerId,
+        selectedTableId,
+        updatedAt: Date.now(),
+      });
+      showToast('Order draft saved.', 'success');
+    }
+  };
+
   return (
     <div className="flex-1 flex flex-col lg:flex-row min-h-0 max-w-[1600px] w-full mx-auto">
-      {/* LEFT PANEL: Menu Catalog */}
-      <div className="flex-1 flex flex-col min-w-0 p-4 sm:p-5 space-y-4">
+      {/* RIGHT PANEL (visually ordered right on desktop): Menu Catalog */}
+      <div className="flex-1 order-2 flex flex-col min-w-0 p-4 sm:p-5 space-y-4">
         {!openShift && (
           <div className="rounded-2xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
             <div className="flex items-center gap-2 font-medium">
@@ -421,8 +532,8 @@ export const POSOrderingScreen: React.FC = () => {
         </div>
       </div>
 
-      {/* RIGHT PANEL: Cart & Orders */}
-      <aside className="w-full lg:w-[400px] xl:w-[430px] shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D162B] flex flex-col">
+      {/* LEFT PANEL (permanently ordered left on desktop): Cart & Orders */}
+      <aside className="order-1 w-full lg:w-[400px] xl:w-[430px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D162B] flex flex-col">
         <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="font-display font-bold text-base flex items-center gap-2">
@@ -503,7 +614,7 @@ export const POSOrderingScreen: React.FC = () => {
           {cart.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 py-12 space-y-2">
               <ShoppingCart className="w-8 h-8 opacity-40" />
-              <p className="text-xs">Tap any dish or beverage on the left to add it to this order.</p>
+              <p className="text-xs">Tap any dish or beverage on the right to add it to this order.</p>
             </div>
           ) : (
             cart.map((ci) => (
@@ -667,29 +778,40 @@ export const POSOrderingScreen: React.FC = () => {
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={handleSubmitOrder}
-            disabled={cart.length === 0 || isSubmitting}
-            className={`w-full py-3.5 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-all ${
-              existingOpenOrder && orderType === 'dine-in'
-                ? 'bg-gradient-to-r from-rose-600 via-orange-600 to-rose-600 hover:brightness-110 text-white shadow-lg shadow-rose-900/25'
-                : 'btn-pos-gradient'
-            }`}
-          >
-            {existingOpenOrder && orderType === 'dine-in' ? (
-              <Flame className="w-4 h-4" />
-            ) : (
-              <Send className="w-4 h-4" />
-            )}
-            <span>
-              {isSubmitting
-                ? 'Sending Order...'
-                : existingOpenOrder && orderType === 'dine-in'
-                ? 'Send EXTRA ORDER (High Priority)'
-                : t(settings.language, 'sendOrder')}
-            </span>
-          </button>
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={handleSaveDraftExplicit}
+              disabled={cart.length === 0}
+              className="col-span-1 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-800 text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>Save</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSubmitOrder}
+              disabled={cart.length === 0 || isSubmitting}
+              className={`col-span-2 py-3 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-all ${
+                existingOpenOrder && orderType === 'dine-in'
+                  ? 'bg-gradient-to-r from-rose-600 via-orange-600 to-rose-600 hover:brightness-110 text-white shadow-lg shadow-rose-900/25'
+                  : 'btn-pos-gradient'
+              }`}
+            >
+              {existingOpenOrder && orderType === 'dine-in' ? (
+                <Flame className="w-4 h-4" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+              <span>
+                {isSubmitting
+                  ? 'Sending...'
+                  : existingOpenOrder && orderType === 'dine-in'
+                  ? 'Send EXTRA ORDER'
+                  : t(settings.language, 'sendOrder')}
+              </span>
+            </button>
+          </div>
         </div>
       </aside>
 

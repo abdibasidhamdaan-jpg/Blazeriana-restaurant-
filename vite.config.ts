@@ -6,7 +6,23 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const pkg = (() => {
+    try {
+      return JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as { version?: string };
+    } catch {
+      return { version: '2.4.0' };
+    }
+  })();
+  const builtAt = new Date().toISOString();
+  const buildId = `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const buildVersion = pkg.version && pkg.version !== '0.0.0' ? pkg.version : '2.4.0';
+
   return {
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(buildId),
+      __APP_BUILD_TIME__: JSON.stringify(builtAt),
+      __APP_BUILD_VERSION__: JSON.stringify(buildVersion),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -46,9 +62,22 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//, /^\/sw\.js$/, /^\/version\.json$/],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           runtimeCaching: [
+            {
+              urlPattern: /\/version\.json(\?.*)?$/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -73,6 +102,30 @@ export default defineConfig(() => {
           enabled: false,
         },
       }),
+      // Emit version.json manifest into dist/ so all connected devices can detect new builds automatically
+      {
+        name: 'emit-live-version-manifest',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          if (!fs.existsSync(distDir)) return;
+          fs.writeFileSync(
+            path.join(distDir, 'version.json'),
+            JSON.stringify(
+              {
+                buildId,
+                version: buildVersion,
+                builtAt,
+                appName: 'MY RESTAURANT POS',
+              },
+              null,
+              2
+            ),
+            'utf8'
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

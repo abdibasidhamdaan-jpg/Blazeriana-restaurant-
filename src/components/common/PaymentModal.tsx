@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -48,6 +48,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ orders: initialOrder
   const { state, currentStaff, processPayment, upsertCustomer, issueReceipt, showToast } = usePOS();
   const { settings, customers, businessRules } = state;
   const receiptConfig = getEffectiveReceiptConfig(settings);
+
+  // Guard background app-shell auto-refresh while cashier is actively settling a payment
+  useEffect(() => {
+    window.__POS_ACTIVE_CHECKOUT__ = true;
+    return () => {
+      window.__POS_ACTIVE_CHECKOUT__ = false;
+    };
+  }, []);
 
   // Always read live orders from global state so partial payments refresh balances immediately
   const orderIds = useMemo(() => initialOrders.map((o) => o.id), [initialOrders]);

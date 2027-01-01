@@ -24,8 +24,16 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
+        request.auth.token.email == 'abdibasidhamdaan@gmail.com' ||
         request.auth.token.email == 'hamdaangurey@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isSignedIn() && (
+        isAdmin() ||
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
       );
     }
 
@@ -39,7 +47,7 @@ service cloud.firestore {
     function isValidTenant(data) {
       return data.keys().hasAll(['ownerUid', 'restaurantName', 'appName', 'currency', 'exchangeRate', 'taxRate', 'language', 'updatedAt'])
         && data.keys().hasOnly(['ownerUid', 'restaurantName', 'appName', 'location', 'phone', 'logoDataUrl', 'currency', 'exchangeRate', 'taxRate', 'language', 'themeId', 'darkMode', 'receiptHeader', 'receiptFooter', 'centralPinHash', 'viewPrintPinHash', 'updatedAt'])
-        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && data.restaurantName is string && data.restaurantName.size() >= 1 && data.restaurantName.size() <= 120
         && data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 80
         && (!('location' in data) || (data.location is string && data.location.size() <= 160))
@@ -58,10 +66,21 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'role', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'addedBy', 'updatedAt'])
+        && isValidId(data.uid)
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && data.role in ['admin', 'manager', 'staff']
+        && (!('addedBy' in data) || (data.addedBy is string && data.addedBy.size() <= 128))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidGenericRecord(data) {
       return data.keys().hasAll(['ownerUid', 'recordType', 'updatedAt'])
-        && data.ownerUid is string && data.ownerUid.size() <= 128
-        && data.recordType is string && data.recordType.size() >= 1 && data.recordType.size() <= 40
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.recordType is string && data.recordType.size() >= 1 && data.recordType.size() <= 60
         && data.updatedAt is timestamp;
     }
 
@@ -69,7 +88,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'ownerUid', 'actorName', 'action', 'createdAt'])
         && data.keys().hasOnly(['id', 'ownerUid', 'actorName', 'actorRole', 'action', 'module', 'details', 'createdAt'])
         && isValidId(data.id)
-        && data.ownerUid is string && data.ownerUid.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
         && (!('actorRole' in data) || (data.actorRole is string && data.actorRole.size() <= 40))
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 160
@@ -89,7 +108,71 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Tenant root
+    // Canonical shared restaurant workspace (/workspaces/main)
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+      allow list: if isAdmin();
+      allow create: if isValidId(workspaceId) && isAdmin() && isValidTenant(incoming()) && incoming().ownerUid == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isValidId(workspaceId) && isWorkspaceMember(workspaceId) && isValidTenant(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow get: if isValidId(workspaceId) && isValidId(memberId) && isSignedIn() && (request.auth.uid == memberId || isAdmin());
+        allow list: if isValidId(workspaceId) && isAdmin();
+        allow create: if isValidId(workspaceId) && isValidId(memberId) && isAdmin() && isValidWorkspaceMember(incoming()) && incoming().uid == memberId && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(memberId) && isAdmin() && isValidWorkspaceMember(incoming()) && incoming().uid == existing().uid && incoming().updatedAt == request.time;
+        allow delete: if isValidId(workspaceId) && isValidId(memberId) && isAdmin();
+      }
+
+      match /records/{recordId} {
+        allow get: if isValidId(workspaceId) && isValidId(recordId) && isWorkspaceMember(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(recordId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(recordId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time;
+        allow delete: if isValidId(workspaceId) && isValidId(recordId) && isAdmin();
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(workspaceId) && isValidId(logId) && isWorkspaceMember(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(logId) && isWorkspaceMember(workspaceId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /orders/{orderId} {
+        allow get: if isValidId(workspaceId) && isValidId(orderId) && isWorkspaceMember(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(orderId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(orderId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time;
+        allow delete: if isValidId(workspaceId) && isValidId(orderId) && isAdmin();
+      }
+
+      match /shifts/{shiftId} {
+        allow get: if isValidId(workspaceId) && isValidId(shiftId) && isWorkspaceMember(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(shiftId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(shiftId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time && (existing().status != 'closed' || isAdmin());
+        allow delete: if false;
+      }
+
+      match /tables/{tableId} {
+        allow get: if isValidId(workspaceId) && isValidId(tableId) && isWorkspaceMember(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(tableId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(tableId) && isWorkspaceMember(workspaceId) && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time;
+        allow delete: if isValidId(workspaceId) && isValidId(tableId) && isAdmin();
+      }
+
+      match /staff/{staffId} {
+        allow get: if isValidId(workspaceId) && isValidId(staffId) && isWorkspaceMember(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(staffId) && isAdmin() && isValidGenericRecord(incoming()) && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(staffId) && isAdmin() && isValidGenericRecord(incoming()) && incoming().ownerUid == existing().ownerUid && incoming().updatedAt == request.time;
+        allow delete: if isValidId(workspaceId) && isValidId(staffId) && isAdmin();
+      }
+    }
+
+    // Legacy tenant root (retained for backwards safety and one-time migration)
     match /tenants/{tenantId} {
       allow get: if isSignedIn() && isValidId(tenantId) && (existing().ownerUid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());

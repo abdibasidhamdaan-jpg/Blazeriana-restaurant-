@@ -1,8 +1,41 @@
 {
   "entities": {
+    "Workspace": {
+      "title": "Shared Restaurant Workspace",
+      "description": "Single central restaurant workspace shared across all authorized devices and staff terminals.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "restaurantName": { "type": "string", "maxLength": 120 },
+        "appName": { "type": "string", "maxLength": 80 },
+        "location": { "type": "string", "maxLength": 160 },
+        "currency": { "type": "string", "enum": ["USD", "SLSH", "SOS"] },
+        "exchangeRate": { "type": "number" },
+        "taxRate": { "type": "number" },
+        "language": { "type": "string", "enum": ["en", "so", "ar"] },
+        "themeId": { "type": "string", "maxLength": 40 },
+        "darkMode": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "restaurantName", "appName", "currency", "exchangeRate", "taxRate", "language", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "Workspace Member",
+      "description": "Authorized Google-authenticated device/user allowed to access the shared restaurant workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "manager", "staff"] },
+        "addedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "updatedAt"]
+    },
     "Tenant": {
-      "title": "Restaurant Tenant",
-      "description": "Restaurant branding, theme, tax, exchange rate, and operational configuration.",
+      "title": "Legacy Restaurant Tenant",
+      "description": "Legacy per-user restaurant tenant retained for backwards compatibility and migration.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -28,6 +61,8 @@
         "ownerUid": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 100 },
         "role": { "type": "string", "enum": ["admin", "manager", "cashier", "waiter", "kitchen", "barista", "inventory", "accountant", "view_print"] },
+        "phone": { "type": "string", "maxLength": 40 },
+        "photoUrl": { "type": "string", "maxLength": 60000 },
         "pinHash": { "type": "string", "maxLength": 128 },
         "active": { "type": "boolean" },
         "online": { "type": "boolean" },
@@ -37,15 +72,30 @@
     },
     "RestaurantTable": {
       "title": "Restaurant Table",
-      "description": "Dining table with section, capacity, status, and waiter assignment.",
+      "description": "Customizable dining table with shape, size, coordinates, status, seating, and waiter assignment.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128 },
         "number": { "type": "string", "maxLength": 20 },
-        "section": { "type": "string", "enum": ["Indoor", "Terrace", "Garden"] },
+        "name": { "type": "string", "maxLength": 80 },
+        "section": { "type": "string", "maxLength": 60 },
         "seats": { "type": "number" },
-        "status": { "type": "string", "enum": ["available", "occupied", "reserved", "cleaning"] },
+        "status": {
+          "type": "string",
+          "enum": ["available", "occupied", "reserved", "waiting_payment", "cleaning", "out_of_service", "vip"]
+        },
+        "shape": { "type": "string", "enum": ["round", "square", "rectangular", "vip"] },
+        "size": { "type": "string", "enum": ["sm", "md", "lg", "xl"] },
+        "customColor": { "type": "string", "maxLength": 20 },
+        "iconUrl": { "type": "string", "maxLength": 40000 },
+        "isVip": { "type": "boolean" },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "rotation": { "type": "number" },
+        "seatingStyle": { "type": "string", "enum": ["standard", "booth", "lounge", "bar"] },
         "assignedWaiterId": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -59,6 +109,7 @@
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "maxLength": 128 },
         "orderNumber": { "type": "string", "maxLength": 40 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
         "orderType": { "type": "string", "enum": ["dine-in", "takeaway", "delivery"] },
         "status": { "type": "string", "enum": ["pending", "in_progress", "ready", "served", "paid", "cancelled", "refunded"] },
         "subtotal": { "type": "number" },
@@ -98,45 +149,77 @@
       "required": ["id", "ownerUid", "actorName", "action", "createdAt"]
     },
     "StateSnapshot": {
-      "title": "Tenant State Record",
-      "description": "Synchronized operational collections document scoped strictly to tenant owner.",
+      "title": "Workspace State Record",
+      "description": "Synchronized operational collections document scoped to the shared workspace or legacy tenant.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "maxLength": 128 },
-        "recordType": { "type": "string", "maxLength": 40 },
+        "recordType": { "type": "string", "maxLength": 60 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "recordType", "updatedAt"]
     }
   },
   "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Canonical shared restaurant workspace root (typically 'main')."
+    },
+    "/workspaces/{workspaceId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Authorized Google-authenticated members allowed to sync the shared workspace."
+    },
+    "/workspaces/{workspaceId}/staff/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Shared employee roster and hashed credentials."
+    },
+    "/workspaces/{workspaceId}/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/RestaurantTable" },
+      "description": "Shared customizable dining tables, layout coordinates, and waiter assignments."
+    },
+    "/workspaces/{workspaceId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Shared live POS, KDS, Barista, and Cashier orders."
+    },
+    "/workspaces/{workspaceId}/shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/CashierShift" },
+      "description": "Shared cashier shifts and settlement reports."
+    },
+    "/workspaces/{workspaceId}/records/{recordId}": {
+      "schema": { "$ref": "#/entities/StateSnapshot" },
+      "description": "Shared operational bundles: menu, tables, layout config, templates, orders, inventory, customers, shifts, receipts, and rules."
+    },
+    "/workspaces/{workspaceId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only activity log across all devices."
+    },
     "/tenants/{tenantId}": {
       "schema": { "$ref": "#/entities/Tenant" },
-      "description": "Restaurant workspace root settings and branding."
+      "description": "Legacy per-user workspace root retained for migration."
     },
     "/tenants/{tenantId}/staff/{staffId}": {
       "schema": { "$ref": "#/entities/StaffMember" },
-      "description": "Employee roster and hashed credentials."
+      "description": "Legacy employee roster."
     },
     "/tenants/{tenantId}/tables/{tableId}": {
       "schema": { "$ref": "#/entities/RestaurantTable" },
-      "description": "Floor tables and waiter lock assignments."
+      "description": "Legacy floor tables."
     },
     "/tenants/{tenantId}/orders/{orderId}": {
       "schema": { "$ref": "#/entities/Order" },
-      "description": "Live POS, KDS, Barista, and Cashier orders."
+      "description": "Legacy live orders."
     },
     "/tenants/{tenantId}/shifts/{shiftId}": {
       "schema": { "$ref": "#/entities/CashierShift" },
-      "description": "Cashier shifts and settlement reports."
+      "description": "Legacy cashier shifts."
     },
     "/tenants/{tenantId}/records/{recordId}": {
       "schema": { "$ref": "#/entities/StateSnapshot" },
-      "description": "Tenant-scoped menu, inventory, reservations, expenses, and customer credit records."
+      "description": "Legacy tenant records."
     },
     "/tenants/{tenantId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Immutable append-only activity log."
+      "description": "Legacy immutable audit log."
     }
   }
 }

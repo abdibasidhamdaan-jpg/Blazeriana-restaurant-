@@ -89,14 +89,23 @@ export const CentralStationScreen: React.FC = () => {
             Live branch activity, active terminals, kitchen & bar queues, and sales monitoring
           </p>
         </div>
-        <div className="text-xs font-semibold">
-          {openShift ? (
-            <span className="text-emerald-600 dark:text-emerald-400">
-              Cashier Shift Open · {openShift.cashierName}
-            </span>
-          ) : (
-            <span className="text-amber-600 dark:text-amber-400">Cashier Shift Closed</span>
-          )}
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="text-xs font-semibold">
+            {openShift ? (
+              <span className="text-emerald-600 dark:text-emerald-400">
+                Cashier Shift Open · {openShift.cashierName}
+              </span>
+            ) : (
+              <span className="text-amber-600 dark:text-amber-400">Cashier Shift Closed</span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('login')}
+            className="btn-pos-gradient px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer"
+          >
+            Open Waiter Station
+          </button>
         </div>
       </div>
 
@@ -153,12 +162,26 @@ export const CentralStationScreen: React.FC = () => {
           </h3>
           <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
             {onlineStaff.map((s) => (
-              <div key={s.id} className="py-2.5 flex items-center justify-between">
-                <div>
-                  <div className="font-semibold">{s.name}</div>
-                  <div className="text-slate-500 capitalize">{s.title}</div>
+              <div key={s.id} className="py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="relative shrink-0">
+                    {s.photoUrl ? (
+                      <img src={s.photoUrl} alt={s.name} className="w-8 h-8 rounded-lg object-cover" />
+                    ) : (
+                      <div className={`w-8 h-8 rounded-lg bg-gradient-to-br ${s.avatarColor} text-white font-bold text-[11px] flex items-center justify-center`}>
+                        {s.initials}
+                      </div>
+                    )}
+                    <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#111C35]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">{s.name}</div>
+                    <div className="text-slate-500 capitalize truncate">
+                      {s.title}{s.phone ? ` · ${s.phone}` : ''}
+                    </div>
+                  </div>
                 </div>
-                <span className="text-slate-400 font-mono-num">
+                <span className="text-slate-400 font-mono-num shrink-0">
                   {new Date(s.lastActiveAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
               </div>

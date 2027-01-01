@@ -1,20 +1,27 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Box,
   ChevronDown,
   ChevronUp,
   Clock,
   Cloud,
   CreditCard,
+  Crown,
   Edit3,
   Flame,
   FolderKanban,
   History,
+  ImagePlus,
+  LayoutGrid,
   Lock,
   LogOut,
+  Map as MapIcon,
   MapPin,
   Merge,
+  Move,
+  Palette,
   Plus,
   Printer,
   Search,
@@ -37,60 +44,60 @@ import {
   formatMoney,
   Order,
   RestaurantTable,
+  TableDisplayStatus,
+  TableGridColumns,
   TableSection,
+  TableShape,
+  TableSize,
   TableStatus,
+  TableViewMode,
 } from '../../types/pos';
+import {
+  ALL_TABLE_STATUSES,
+  CORE_8_DISPLAY_STATUSES,
+  DEFAULT_TABLE_LAYOUT_CONFIG,
+  getEffectiveTableTheme,
+  getGridColumnsClass,
+  hexToRgba,
+  normalizeTableLayoutConfig,
+  resolveTableDisplayStatus,
+  TABLE_DISPLAY_STATUS_META,
+  TABLE_SHAPE_OPTIONS,
+  TABLE_STATUS_LABELS,
+} from '../../lib/tableDesign';
 import { PaymentModal } from '../common/PaymentModal';
+import { getStatusIcon, TableFloorPlan } from './TableFloorPlan';
+import { TableCustomizeDrawer } from './TableCustomizeDrawer';
+import { TableLeftCartPanel } from './TableLeftCartPanel';
 
-const STATUS_META: Record<
-  TableStatus,
-  {
-    label: string;
-    dot: string;
-    border: string;
-    bg: string;
-    badgeBg: string;
-    badgeText: string;
-    accentText: string;
-  }
-> = {
-  available: {
-    label: 'AVAILABLE',
-    dot: 'bg-emerald-500',
-    border: 'border-emerald-300/90 dark:border-emerald-800/80 hover:border-emerald-500',
-    bg: 'bg-white dark:bg-[#101A2F]',
-    badgeBg: 'bg-emerald-50 dark:bg-emerald-950/60',
-    badgeText: 'text-emerald-700 dark:text-emerald-300',
-    accentText: 'text-emerald-600 dark:text-emerald-400',
-  },
-  occupied: {
-    label: 'OCCUPIED',
-    dot: 'bg-orange-500',
-    border: 'border-orange-300/90 dark:border-orange-800/80 hover:border-orange-500',
-    bg: 'bg-orange-50/45 dark:bg-orange-950/20',
-    badgeBg: 'bg-orange-100/80 dark:bg-orange-950/60',
-    badgeText: 'text-orange-700 dark:text-orange-300',
-    accentText: 'text-orange-600 dark:text-orange-400',
-  },
-  reserved: {
-    label: 'RESERVED',
-    dot: 'bg-rose-500',
-    border: 'border-rose-300/90 dark:border-rose-800/80 hover:border-rose-500',
-    bg: 'bg-rose-50/40 dark:bg-rose-950/20',
-    badgeBg: 'bg-rose-100/80 dark:bg-rose-950/60',
-    badgeText: 'text-rose-700 dark:text-rose-300',
-    accentText: 'text-rose-600 dark:text-rose-400',
-  },
-  cleaning: {
-    label: 'CLEANING',
-    dot: 'bg-slate-400',
-    border: 'border-slate-300 dark:border-slate-700 hover:border-slate-400',
-    bg: 'bg-slate-50/80 dark:bg-slate-900/50',
-    badgeBg: 'bg-slate-200/75 dark:bg-slate-800',
-    badgeText: 'text-slate-600 dark:text-slate-300',
-    accentText: 'text-slate-600 dark:text-slate-400',
-  },
-};
+async function resizeTableIconFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 96;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(16, Math.round(img.width * scale));
+        const h = Math.max(16, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Could not process image.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/png', 0.88));
+      };
+      img.onerror = () => reject(new Error('Invalid image file.'));
+      img.src = String(reader.result || '');
+    };
+    reader.onerror = () => reject(new Error('Failed to read image file.'));
+    reader.readAsDataURL(file);
+  });
+}
 
 function getKitchenStatusChip(ordersList: Order[]): { label: string; cls: string } | null {
   if (ordersList.length === 0) return null;
@@ -122,21 +129,31 @@ function getKitchenStatusChip(ordersList: Order[]): { label: string; cls: string
   return null;
 }
 
-type TopFilter = 'all' | 'mine' | TableStatus;
+type TopFilter = 'all' | 'mine' | TableDisplayStatus;
 
 export const TableManagementScreen: React.FC = () => {
   const {
     state,
     currentStaff,
     cloudSyncActive,
+    connectedDevicesCount,
+    sharedSyncMode,
     setSelectedTableId,
+    selectedTableId,
     navigate,
     upsertTable,
     deleteTable,
     addTableSection,
     renameTableSection,
     deleteTableSection,
+    updateTableLayoutConfig,
+    saveTableLayoutTemplate,
+    applyTableLayoutTemplate,
+    deleteTableLayoutTemplate,
+    updateTablePositionAndSize,
     setTableStatus,
+    toggleTableDisabled,
+    ensureAll99Tables,
     assignWaiterToTable,
     transferTable,
     mergeTables,
@@ -145,7 +162,12 @@ export const TableManagementScreen: React.FC = () => {
     logoutStaff,
     showToast,
   } = usePOS();
-  const { settings, tables, orders, staff, auditLogs, tableSections } = state;
+  const { settings, tables, orders, staff, auditLogs, tableSections, tableTemplates, issuedReceipts, tableDrafts } = state;
+  const layoutConfig = useMemo(
+    () => normalizeTableLayoutConfig(state.tableLayoutConfig || DEFAULT_TABLE_LAYOUT_CONFIG),
+    [state.tableLayoutConfig]
+  );
+  const floorTheme = useMemo(() => getEffectiveTableTheme(layoutConfig), [layoutConfig]);
   const isOnline = useOnlineStatus();
 
   // Live clock for top header date/time & elapsed order times
@@ -160,7 +182,22 @@ export const TableManagementScreen: React.FC = () => {
   const [topFilter, setTopFilter] = useState<TopFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Clicking any compact card opens the Table Details Modal
+  // Selected table loaded into the permanent LEFT Order Cart
+  const [cartTableId, setCartTableId] = useState<string | null>(() => selectedTableId || tables[0]?.id || null);
+  useEffect(() => {
+    if (selectedTableId && tables.some((t) => t.id === selectedTableId)) {
+      setCartTableId(selectedTableId);
+    } else if ((!cartTableId || !tables.some((t) => t.id === cartTableId)) && tables.length > 0) {
+      setCartTableId(tables[0].id);
+    }
+  }, [selectedTableId, tables, cartTableId]);
+
+  const activeCartTable = useMemo(
+    () => (cartTableId ? tables.find((t) => t.id === cartTableId) || null : null),
+    [cartTableId, tables]
+  );
+
+  // Table Details Modal (Waiter assign, Transfer, Merge, History, Admin Edit/Disable/Delete)
   const [detailTableId, setDetailTableId] = useState<string | null>(null);
   const detailTable = useMemo(
     () => (detailTableId ? tables.find((t) => t.id === detailTableId) || null : null),
@@ -199,6 +236,11 @@ export const TableManagementScreen: React.FC = () => {
 
   // Collapsible audit log
   const [auditOpen, setAuditOpen] = useState(false);
+
+  // Floor plan customization & interactive edit mode
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [editMode, setEditMode] = useState(false);
+  const iconFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const canManageTables =
     currentStaff?.role === 'admin' ||
@@ -245,26 +287,90 @@ export const TableManagementScreen: React.FC = () => {
     return getUnpaidOrders(tb).some((o) => o.waiterId === currentStaff.id);
   };
 
-  // Derive effective status: never show an empty unassigned table without unpaid orders as occupied unless explicitly reserved/cleaning
+  // Derive effective status across all 7 statuses (auto-detects waiting_payment when preliminary bill was printed)
   const getEffectiveStatus = (tb: RestaurantTable): TableStatus => {
     const unpaid = getUnpaidOrders(tb);
-    if (unpaid.length > 0) return 'occupied';
-    if (tb.status === 'occupied') return 'available';
+    if (unpaid.length > 0) {
+      if (tb.status === 'waiting_payment') return 'waiting_payment';
+      const unpaidIds = new Set(unpaid.map((o) => o.id));
+      const billPrinted = issuedReceipts.some(
+        (r) =>
+          (r.isPreliminary || r.billType === 'preliminary') &&
+          (r.tableNumber === tb.number || r.orderIds?.some((oid) => unpaidIds.has(oid)))
+      );
+      if (billPrinted) return 'waiting_payment';
+      return 'occupied';
+    }
+    if (tb.status === 'occupied' || tb.status === 'waiting_payment') {
+      return tb.isVip ? 'vip' : 'available';
+    }
     return tb.status;
   };
 
-  const counts = useMemo(
-    () => ({
+  const getPaymentStatusLabel = (tb: RestaurantTable, unpaid: Order[]): string => {
+    if (unpaid.length === 0) return 'Paid';
+    const paidSum = unpaid.reduce((s, o) => s + (o.paidAmount || 0), 0);
+    const totalSum = unpaid.reduce((s, o) => s + (o.total || 0), 0);
+    if (tb.status === 'waiting_payment' || getEffectiveStatus(tb) === 'waiting_payment') {
+      return 'Waiting Pay';
+    }
+    if (paidSum > 0 && paidSum < totalSum) return 'Partial';
+    return 'Unpaid';
+  };
+
+  const hasRecentPaidOrder = (tb: RestaurantTable): boolean => {
+    const paidOrders = orders.filter(
+      (o) =>
+        (o.tableId === tb.id || o.tableNumber === tb.number) &&
+        o.status === 'paid'
+    );
+    if (paidOrders.length === 0) return false;
+    const latest = paidOrders.reduce((max, o) => {
+      const ts = Date.parse(o.updatedAt || o.createdAt) || 0;
+      return ts > max ? ts : max;
+    }, 0);
+    // Show Paid status badge for 2 hours after settlement unless table is reset/reserved/cleaning
+    return latest > 0 && Date.now() - latest < 2 * 60 * 60 * 1000;
+  };
+
+  const getDisplayStatus = (tb: RestaurantTable): TableDisplayStatus => {
+    const unpaid = getUnpaidOrders(tb);
+    const unpaidIds = new Set(unpaid.map((o) => o.id));
+    const billPrinted =
+      unpaid.length > 0 &&
+      issuedReceipts.some(
+        (r) =>
+          (r.isPreliminary || r.billType === 'preliminary') &&
+          (r.tableNumber === tb.number || r.orderIds?.some((oid) => unpaidIds.has(oid)))
+      );
+    return resolveTableDisplayStatus(tb, unpaid, billPrinted, hasRecentPaidOrder(tb));
+  };
+
+  const counts = useMemo(() => {
+    const map: Record<string, number> = {
       all: tables.length,
       mine: tables.filter((tb) => isMyTable(tb)).length,
-      available: tables.filter((tb) => getEffectiveStatus(tb) === 'available').length,
-      occupied: tables.filter((tb) => getEffectiveStatus(tb) === 'occupied').length,
-      reserved: tables.filter((tb) => getEffectiveStatus(tb) === 'reserved').length,
-      cleaning: tables.filter((tb) => getEffectiveStatus(tb) === 'cleaning').length,
-    }),
+      available: 0,
+      occupied: 0,
+      pending: 0,
+      preparing: 0,
+      ready: 0,
+      served: 0,
+      waiting_payment: 0,
+      paid: 0,
+      reserved: 0,
+      cleaning: 0,
+      out_of_service: 0,
+      vip: 0,
+    };
+    for (const tb of tables) {
+      const ds = getDisplayStatus(tb);
+      map[ds] = (map[ds] || 0) + 1;
+      if (tb.isVip && ds !== 'vip') map.vip += 1;
+    }
+    return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [tables, orders, currentStaff?.id]
-  );
+  }, [tables, orders, issuedReceipts, currentStaff?.id]);
 
   const sectionCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -278,17 +384,21 @@ export const TableManagementScreen: React.FC = () => {
     const q = searchQuery.trim().toLowerCase();
     return tables.filter((tb) => {
       if (section !== 'All' && tb.section !== section) return false;
-      const effStatus = getEffectiveStatus(tb);
+      const ds = getDisplayStatus(tb);
       if (topFilter === 'mine' && !isMyTable(tb)) return false;
-      if (topFilter !== 'all' && topFilter !== 'mine' && effStatus !== topFilter) return false;
+      if (topFilter === 'vip') {
+        if (ds !== 'vip' && !tb.isVip) return false;
+      } else if (topFilter !== 'all' && topFilter !== 'mine' && ds !== topFilter) {
+        return false;
+      }
       if (q) {
-        const hay = `${tb.number} ${tb.name || ''} ${tb.section} ${tb.assignedWaiterName || ''} ${tb.notes || ''}`.toLowerCase();
+        const hay = `${tb.number} ${tb.name || ''} ${tb.section} ${tb.assignedWaiterName || ''} ${tb.notes || ''} ${tb.shape || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tables, orders, section, topFilter, searchQuery, currentStaff?.id]);
+  }, [tables, orders, issuedReceipts, section, topFilter, searchQuery, currentStaff?.id]);
 
   const tableAuditLogs = useMemo(
     () => auditLogs.filter((l) => l.module === 'Tables').slice(0, 12),
@@ -330,6 +440,11 @@ export const TableManagementScreen: React.FC = () => {
         section: section === 'All' ? sections[0] || 'Indoor' : section,
         seats: 4,
         status: 'available',
+        shape: 'square',
+        size: 'md',
+        seatingStyle: 'standard',
+        isVip: false,
+        rotation: 0,
         assignedWaiterId: null,
         assignedWaiterName: null,
         currentOrderId: null,
@@ -365,11 +480,15 @@ export const TableManagementScreen: React.FC = () => {
       return;
     }
 
-    // Do not mark a table occupied unless an order has actually been submitted
+    // Do not mark a table occupied/waiting_payment unless an order has actually been submitted
     const hasSubmittedOrder = editModal.mode === 'edit' && getUnpaidOrders(editModal.table).length > 0;
     const requestedStatus = editModal.table.status;
     const safeStatus: TableStatus =
-      requestedStatus === 'occupied' && !hasSubmittedOrder ? 'available' : requestedStatus;
+      (requestedStatus === 'occupied' || requestedStatus === 'waiting_payment') && !hasSubmittedOrder
+        ? editModal.table.isVip
+          ? 'vip'
+          : 'available'
+        : requestedStatus;
 
     if (addingCustomSection && finalSection && !sections.includes(finalSection)) {
       addTableSection(finalSection);
@@ -428,14 +547,22 @@ export const TableManagementScreen: React.FC = () => {
     if (detailTableId === deleteTarget.table.id) setDetailTableId(null);
   };
 
-  // Compact top filter pills
-  const filterItems: { id: TopFilter; label: string; count: number; dot?: string }[] = [
-    { id: 'all', label: 'ALL TABLES', count: counts.all },
-    { id: 'mine', label: 'MY TABLES', count: counts.mine, dot: 'bg-blue-500' },
-    { id: 'available', label: 'AVAILABLE', count: counts.available, dot: 'bg-emerald-500' },
-    { id: 'occupied', label: 'OCCUPIED', count: counts.occupied, dot: 'bg-orange-500' },
-    { id: 'reserved', label: 'RESERVED', count: counts.reserved, dot: 'bg-rose-500' },
-    { id: 'cleaning', label: 'CLEANING', count: counts.cleaning, dot: 'bg-slate-400' },
+  // Compact top filter pills across all 8 core visual statuses + operational states
+  const filterItems: { id: TopFilter; label: string; count: number; color?: string }[] = [
+    { id: 'all', label: 'ALL', count: counts.all || 0 },
+    { id: 'mine', label: 'MINE', count: counts.mine || 0, color: '#3B82F6' },
+    ...CORE_8_DISPLAY_STATUSES.map((st) => ({
+      id: st as TopFilter,
+      label: TABLE_DISPLAY_STATUS_META[st].label,
+      count: counts[st] || 0,
+      color:
+        st in layoutConfig.statusColors
+          ? layoutConfig.statusColors[st as TableStatus]
+          : TABLE_DISPLAY_STATUS_META[st].color,
+    })),
+    { id: 'reserved', label: 'Reserved', count: counts.reserved || 0, color: layoutConfig.statusColors.reserved },
+    { id: 'cleaning', label: 'Cleaning', count: counts.cleaning || 0, color: layoutConfig.statusColors.cleaning },
+    { id: 'out_of_service', label: 'Disabled', count: counts.out_of_service || 0, color: layoutConfig.statusColors.out_of_service },
   ];
 
   // Ensure elapsed time uses tick dependency cleanly
@@ -500,26 +627,113 @@ export const TableManagementScreen: React.FC = () => {
           </button>
         </div>
 
-        {/* Compact Top Bar: Title, Sync, Search, Actions */}
+        {/* Compact Top Bar: Title, Shared Sync, View Mode, Theme, Search, Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-[#111C35] border border-slate-200/90 dark:border-slate-800 rounded-xl px-3 py-2.5 shadow-sm">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
             <h1 className="font-display text-base sm:text-lg font-bold tracking-tight whitespace-nowrap">
               Floor Tables
             </h1>
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800/80 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-              <Cloud className="w-3 h-3 text-emerald-500" />
-              {cloudSyncActive ? 'Live Sync' : 'Local Sync'}
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap ${
+                sharedSyncMode !== 'offline'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60'
+                  : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60'
+              }`}
+              title="All devices share this single restaurant database in real time"
+            >
+              <Cloud className="w-3 h-3" />
+              {cloudSyncActive
+                ? `Cloud + ${connectedDevicesCount} Live`
+                : sharedSyncMode === 'live-hub'
+                ? `Shared DB · ${connectedDevicesCount} Live`
+                : 'Offline Mode'}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-initial justify-end">
-            <div className="relative flex-1 sm:flex-initial sm:w-52 min-w-[140px]">
+            {/* View Mode Switcher */}
+            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5">
+              {(
+                [
+                  { id: 'grid', label: 'Grid', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
+                  { id: 'floor2d', label: '2D', icon: <MapIcon className="w-3.5 h-3.5" /> },
+                  { id: 'floor3d', label: '3D', icon: <Box className="w-3.5 h-3.5" /> },
+                ] as Array<{ id: TableViewMode; label: string; icon: React.ReactNode }>
+              ).map((vm) => (
+                <button
+                  key={vm.id}
+                  type="button"
+                  onClick={() => {
+                    updateTableLayoutConfig({ viewMode: vm.id });
+                    if (vm.id === 'grid') setEditMode(false);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer transition-colors ${
+                    layoutConfig.viewMode === vm.id
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {vm.icon}
+                  <span>{vm.label}</span>
+                </button>
+              ))}
+            </div>
+
+            {/* Admin 6 / 7 / 8 Columns Per Row Switcher */}
+            {layoutConfig.viewMode === 'grid' && (
+              <div
+                data-testid="grid-columns-switcher"
+                className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5"
+                title="Tables per row (Desktop)"
+              >
+                {([6, 7, 8] as TableGridColumns[]).map((cols) => (
+                  <button
+                    key={cols}
+                    type="button"
+                    onClick={() => updateTableLayoutConfig({ gridColumns: cols })}
+                    className={`px-2 py-1 rounded-md text-[10.5px] font-bold font-mono-num cursor-pointer transition-colors ${
+                      (layoutConfig.gridColumns || 6) === cols
+                        ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {cols} Col
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {canManageTables && layoutConfig.viewMode !== 'grid' && (
+              <button
+                type="button"
+                onClick={() => setEditMode((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap ${
+                  editMode
+                    ? 'bg-amber-500 text-white border-amber-500 shadow-xs'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Move className="w-3.5 h-3.5" />
+                <span>{editMode ? 'Done Layout' : 'Edit Layout'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setCustomizeOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+            >
+              <Palette className="w-3.5 h-3.5 text-violet-500" />
+              <span className="hidden sm:inline">Theme</span>
+            </button>
+
+            <div className="relative flex-1 sm:flex-initial sm:w-44 min-w-[120px]">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search table, waiter..."
+                placeholder="Search table..."
                 className="w-full pl-7 pr-6 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs focus:outline-none focus:border-blue-500"
               />
               {searchQuery && (
@@ -533,6 +747,16 @@ export const TableManagementScreen: React.FC = () => {
               )}
             </div>
 
+            {canManageTables && tables.length < 99 && (
+              <button
+                type="button"
+                onClick={() => ensureAll99Tables()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-400/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+              >
+                <span>Fill T-01..T-99</span>
+              </button>
+            )}
+
             {canManageTables && (
               <>
                 <button
@@ -544,7 +768,7 @@ export const TableManagementScreen: React.FC = () => {
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-bold cursor-pointer whitespace-nowrap"
                 >
                   <FolderKanban className="w-3.5 h-3.5" />
-                  <span>Sections</span>
+                  <span className="hidden sm:inline">Sections</span>
                 </button>
                 <button
                   type="button"
@@ -559,7 +783,7 @@ export const TableManagementScreen: React.FC = () => {
           </div>
         </div>
 
-        {/* Compact Status Filters + Counts */}
+        {/* Compact Status Filters + Counts (All 7 Customizable Colors) */}
         <div className="flex flex-wrap items-center gap-1.5">
           {filterItems.map((item) => {
             const active = topFilter === item.id;
@@ -568,18 +792,28 @@ export const TableManagementScreen: React.FC = () => {
                 key={item.id}
                 type="button"
                 onClick={() => setTopFilter(item.id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold tracking-tight transition-all cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10.5px] font-bold tracking-tight transition-all cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'bg-slate-900 dark:bg-blue-600 text-white border-slate-900 dark:border-blue-500 shadow-sm'
+                    ? 'text-white border-transparent shadow-sm'
                     : 'bg-white dark:bg-[#111C35] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800 hover:border-slate-400'
                 }`}
+                style={
+                  active
+                    ? { backgroundColor: item.color || floorTheme.accent }
+                    : undefined
+                }
               >
-                {item.dot && <span className={`w-2 h-2 rounded-full shrink-0 ${item.dot}`} />}
+                {item.color && (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: active ? '#FFFFFF' : item.color }}
+                  />
+                )}
                 <span>{item.label}</span>
                 <span
                   className={`font-mono-num text-[10px] px-1.5 py-0.2 rounded ${
                     active
-                      ? 'bg-white/20 text-white'
+                      ? 'bg-white/25 text-white'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
@@ -619,142 +853,184 @@ export const TableManagementScreen: React.FC = () => {
           ))}
         </div>
 
-        {/* DENSE COMPACT MULTI-COLUMN GRID (6 columns on large screens, 2 on mobile) */}
-        {filtered.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111C35] p-8 text-center space-y-2">
-            <MapPin className="w-6 h-6 text-slate-400 mx-auto" />
-            <div className="text-sm font-bold">No matching tables</div>
-            <p className="text-xs text-slate-500">
-              Try another status filter or section{canManageTables ? ', or add a new table.' : '.'}
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-2.5">
-            {filtered.map((tb) => {
-              const effStatus = getEffectiveStatus(tb);
-              const meta = STATUS_META[effStatus];
-              const unpaidOrders = getUnpaidOrders(tb);
-              const primaryOrder = unpaidOrders.find((o) => !o.isExtraOrder) || unpaidOrders[0];
-              const extraCount = unpaidOrders.filter((o) => o.isExtraOrder).length;
-              const itemCount = unpaidOrders.reduce(
-                (sum, o) => sum + o.items.reduce((s, it) => s + it.qty, 0),
-                0
-              );
-              const totalDue = unpaidOrders.reduce(
-                (sum, o) => sum + Math.max(0, o.total - o.paidAmount),
-                0
-              );
-              const guestCount = primaryOrder?.partySize || tb.seats;
-              const kitchenChip = getKitchenStatusChip(unpaidOrders);
-              const lockedByOther =
-                Boolean(tb.assignedWaiterId) &&
-                tb.assignedWaiterId !== currentStaff?.id &&
-                !currentStaff?.permissions.canOverrideTableLock;
+        {/* MAIN WORKSPACE: Permanent ORDER CART on LEFT + 99-Table Grid on RIGHT */}
+        <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-start">
+          <TableLeftCartPanel
+            selectedTable={activeCartTable}
+            displayStatus={activeCartTable ? getDisplayStatus(activeCartTable) : null}
+            unpaidOrders={activeCartTable ? getUnpaidOrders(activeCartTable) : []}
+            canPrintBill={canPrintBill}
+            canProcessPayments={canProcessPayments}
+            onOpenDetails={(tb) => setDetailTableId(tb.id)}
+            onOpenPayment={(tb) => setPayTable(tb)}
+            onOpenFullPOS={(tb) => openTableInPOS(tb)}
+            tick={tick}
+          />
 
-              return (
-                <button
-                  key={tb.id}
-                  type="button"
-                  onClick={() => setDetailTableId(tb.id)}
-                  className={`group text-left rounded-xl border p-2.5 flex flex-col justify-between gap-2 min-h-[126px] transition-all shadow-[0_1px_4px_rgba(15,23,42,0.06)] hover:shadow-md cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${meta.border} ${meta.bg}`}
-                >
-                  {/* Row 1: Table # + Status Dot */}
-                  <div className="flex items-start justify-between gap-1">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1 flex-wrap">
-                        <span className="font-mono-num text-[15px] font-extrabold leading-none text-slate-900 dark:text-white">
-                          {tb.number}
-                        </span>
-                        {tb.mergedWith.length > 0 && (
-                          <span className="text-[9px] font-bold text-blue-600 dark:text-blue-400">
-                            +{tb.mergedWith.join(',')}
+          <div className="flex-1 min-w-0">
+            {filtered.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111C35] p-8 text-center space-y-2">
+                <MapPin className="w-6 h-6 text-slate-400 mx-auto" />
+                <div className="text-sm font-bold">No matching tables</div>
+                <p className="text-xs text-slate-500">
+                  Try another status filter or section{canManageTables ? ', or add a new table.' : '.'}
+                </p>
+              </div>
+            ) : layoutConfig.viewMode === 'floor2d' || layoutConfig.viewMode === 'floor3d' ? (
+              <TableFloorPlan
+                tables={filtered}
+                layoutConfig={layoutConfig}
+                settings={settings}
+                editMode={editMode}
+                is3D={layoutConfig.viewMode === 'floor3d'}
+                canManageTables={canManageTables}
+                currentStaffId={currentStaff?.id}
+                canOverrideTableLock={currentStaff?.permissions.canOverrideTableLock}
+                getUnpaidOrders={getUnpaidOrders}
+                getEffectiveStatus={getEffectiveStatus}
+                getPaymentStatusLabel={getPaymentStatusLabel}
+                onSelectTable={(id) => {
+                  setCartTableId(id);
+                  setSelectedTableId(id);
+                }}
+                onCommitGeometry={updateTablePositionAndSize}
+                tick={tick}
+              />
+            ) : (
+              <div
+                data-testid="tables-99-grid"
+                className="rounded-2xl border p-2.5 sm:p-3 transition-colors"
+                style={{
+                  backgroundColor: floorTheme.canvasBg,
+                  borderColor: floorTheme.canvasGrid,
+                }}
+              >
+                <div className={`grid ${getGridColumnsClass(layoutConfig.gridColumns)} gap-2`}>
+                  {filtered.map((tb) => {
+                    const ds = getDisplayStatus(tb);
+                    const effStatus = getEffectiveStatus(tb);
+                    const statusColor =
+                      tb.customColor ||
+                      (ds in layoutConfig.statusColors
+                        ? layoutConfig.statusColors[ds as TableStatus]
+                        : TABLE_DISPLAY_STATUS_META[ds].color) ||
+                      '#10B981';
+                    const statusMeta = TABLE_DISPLAY_STATUS_META[ds];
+                    const unpaidOrders = getUnpaidOrders(tb);
+                    const primaryOrder = unpaidOrders.find((o) => !o.isExtraOrder) || unpaidOrders[0];
+                    const extraCount = unpaidOrders.filter((o) => o.isExtraOrder).length;
+                    const draftCount = (tableDrafts?.[tb.id]?.items || []).reduce((s, it) => s + it.qty, 0);
+                    const totalDue = unpaidOrders.reduce(
+                      (sum, o) => sum + Math.max(0, o.total - o.paidAmount),
+                      0
+                    );
+                    const isSelected = activeCartTable?.id === tb.id;
+                    const isVip = tb.shape === 'vip' || Boolean(tb.isVip) || effStatus === 'vip';
+                    const isRound = tb.shape === 'round';
+                    const lockedByOther =
+                      Boolean(tb.assignedWaiterId) &&
+                      tb.assignedWaiterId !== currentStaff?.id &&
+                      !currentStaff?.permissions.canOverrideTableLock;
+
+                    return (
+                      <button
+                        key={tb.id}
+                        type="button"
+                        data-testid={`table-card-${tb.number}`}
+                        onClick={() => {
+                          setCartTableId(tb.id);
+                          setSelectedTableId(tb.id);
+                        }}
+                        onDoubleClick={() => setDetailTableId(tb.id)}
+                        style={{
+                          backgroundColor: floorTheme.cardBg,
+                          color: floorTheme.cardText,
+                          borderColor: isSelected ? '#2563EB' : hexToRgba(statusColor, 0.72),
+                          borderRadius: isRound ? '20px' : '12px',
+                          boxShadow: isSelected
+                            ? '0 0 0 3px rgba(37, 99, 235, 0.28)'
+                            : `0 2px 8px ${hexToRgba(statusColor, floorTheme.isDark ? 0.16 : 0.08)}`,
+                          opacity: tb.disabled ? 0.55 : 1,
+                        }}
+                        className="group text-left border-2 p-2 flex flex-col justify-between gap-1.5 min-h-[100px] transition-all hover:scale-[1.02] cursor-pointer focus:outline-none"
+                      >
+                        {/* Row 1: Table # + Status dot */}
+                        <div className="flex items-start justify-between gap-1">
+                          <div className="min-w-0 flex items-center gap-1">
+                            {isVip && <Crown className="w-3 h-3 text-amber-400 shrink-0" />}
+                            <span className="font-mono-num text-xs sm:text-[13px] font-extrabold leading-none truncate">
+                              {tb.number}
+                            </span>
+                          </div>
+                          <span
+                            style={{
+                              backgroundColor: hexToRgba(statusColor, 0.18),
+                              color: statusColor,
+                            }}
+                            className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[8px] font-extrabold tracking-wide shrink-0 leading-none"
+                          >
+                            {statusMeta.shortLabel}
                           </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5 leading-tight">
-                        {tb.section}
-                      </div>
-                    </div>
+                        </div>
 
-                    <span
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-extrabold tracking-wide shrink-0 ${meta.badgeBg} ${meta.badgeText}`}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
-                      {meta.label}
-                    </span>
-                  </div>
+                        {/* Row 2: Section / Seats / Waiter / Draft badge */}
+                        <div className="space-y-0.5 text-[9.5px] leading-tight opacity-85">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate">{tb.section}</span>
+                            <span className="inline-flex items-center gap-0.5 font-mono-num shrink-0">
+                              <Users className="w-2.5 h-2.5 opacity-60" />
+                              {primaryOrder?.partySize || tb.seats}
+                            </span>
+                          </div>
+                          {tb.assignedWaiterName ? (
+                            <div className="flex items-center gap-0.5 truncate">
+                              {lockedByOther ? (
+                                <Lock className="w-2.5 h-2.5 text-orange-400 shrink-0" />
+                              ) : (
+                                <User className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                              )}
+                              <span className="truncate">{tb.assignedWaiterName.split(' ')[0]}</span>
+                            </div>
+                          ) : null}
+                          {draftCount > 0 && (
+                            <div className="text-[8.5px] font-bold text-blue-600 dark:text-blue-400">
+                              +{draftCount} in cart
+                            </div>
+                          )}
+                        </div>
 
-                  {/* Row 2: Guests · Waiter · Items */}
-                  <div className="space-y-1 text-[10.5px] leading-tight">
-                    <div className="flex items-center justify-between gap-1 text-slate-600 dark:text-slate-300">
-                      <span className="inline-flex items-center gap-1 truncate min-w-0">
-                        {lockedByOther ? (
-                          <Lock className="w-2.5 h-2.5 text-orange-500 shrink-0" />
-                        ) : (
-                          <User className="w-2.5 h-2.5 text-slate-400 shrink-0" />
-                        )}
-                        <span className="truncate font-medium">
-                          {tb.assignedWaiterName ? tb.assignedWaiterName.split(' ')[0] : 'Unassigned'}
-                        </span>
-                      </span>
-                      <span className="inline-flex items-center gap-0.5 font-mono-num font-semibold shrink-0">
-                        <Users className="w-2.5 h-2.5 text-slate-400" />
-                        {guestCount}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="inline-flex items-center gap-0.5 text-slate-500 dark:text-slate-400 font-mono-num">
-                        <UtensilsCrossed className="w-2.5 h-2.5 shrink-0" />
-                        {itemCount > 0 ? `${itemCount} item${itemCount === 1 ? '' : 's'}` : '0 items'}
-                      </span>
-                      {primaryOrder ? (
-                        <span className="inline-flex items-center gap-0.5 text-slate-500 dark:text-slate-400 font-mono-num">
-                          <Clock className="w-2.5 h-2.5 shrink-0" />
-                          {elapsedFor(tb.openedAt || primaryOrder.createdAt)}
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-slate-400 font-mono-num">—</span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Row 3: Total + Kitchen Status */}
-                  <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-1">
-                    <span
-                      className={`font-mono-num text-[12px] font-extrabold leading-none ${
-                        totalDue > 0 ? meta.accentText : 'text-slate-400 dark:text-slate-500'
-                      }`}
-                    >
-                      {totalDue > 0
-                        ? formatMoney(totalDue, settings.currency, settings.exchangeRate)
-                        : '$0.00'}
-                    </span>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {extraCount > 0 && (
-                        <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-rose-600 text-white text-[8.5px] font-extrabold">
-                          <Flame className="w-2.5 h-2.5" />+{extraCount}
-                        </span>
-                      )}
-                      {kitchenChip ? (
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold leading-none ${kitchenChip.cls}`}
+                        {/* Row 3: Total + Elapsed Duration */}
+                        <div
+                          className="pt-1 border-t flex items-center justify-between gap-1"
+                          style={{ borderColor: hexToRgba(floorTheme.cardText, 0.12) }}
                         >
-                          {kitchenChip.label}
-                        </span>
-                      ) : (
-                        <span className="text-[9px] text-slate-400 font-medium">
-                          {effStatus === 'available' ? 'Ready' : effStatus === 'cleaning' ? 'Clean' : 'Hold'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
+                          <span
+                            className="font-mono-num text-[10.5px] font-extrabold leading-none truncate"
+                            style={{ color: totalDue > 0 ? statusColor : hexToRgba(floorTheme.cardText, 0.45) }}
+                          >
+                            {totalDue > 0
+                              ? formatMoney(totalDue, settings.currency, settings.exchangeRate)
+                              : '$0'}
+                          </span>
+                          {primaryOrder ? (
+                            <span className="inline-flex items-center gap-0.5 font-mono-num text-[8.5px] opacity-80 shrink-0">
+                              <Clock className="w-2 h-2" />
+                              {elapsedFor(tb.openedAt || primaryOrder.createdAt)}
+                            </span>
+                          ) : extraCount > 0 ? (
+                            <span className="px-1 rounded bg-rose-600 text-white text-[8px] font-bold">
+                              +{extraCount}
+                            </span>
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
-        )}
+        </div>
 
         {/* Compact Collapsible Table Activity Log */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111C35] overflow-hidden">
@@ -801,7 +1077,8 @@ export const TableManagementScreen: React.FC = () => {
       {/* ================= TABLE DETAILS MODAL (Opened by clicking any compact card) ================= */}
       {detailTable && (() => {
         const effStatus = getEffectiveStatus(detailTable);
-        const meta = STATUS_META[effStatus];
+        const statusColor = detailTable.customColor || layoutConfig.statusColors[effStatus] || '#10B981';
+        const statusMeta = TABLE_STATUS_LABELS[effStatus];
         const unpaidOrders = getUnpaidOrders(detailTable);
         const primaryOrder = unpaidOrders.find((o) => !o.isExtraOrder) || unpaidOrders[0];
         const totalDue = unpaidOrders.reduce((s, o) => s + Math.max(0, o.total - o.paidAmount), 0);
@@ -818,6 +1095,9 @@ export const TableManagementScreen: React.FC = () => {
               <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
+                    {detailTable.iconUrl && (
+                      <img src={detailTable.iconUrl} alt="" className="w-6 h-6 rounded object-cover" />
+                    )}
                     <h3 className="font-display text-xl font-bold font-mono-num">
                       {detailTable.number}
                     </h3>
@@ -827,10 +1107,14 @@ export const TableManagementScreen: React.FC = () => {
                       </span>
                     )}
                     <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold ${meta.badgeBg} ${meta.badgeText}`}
+                      style={{
+                        backgroundColor: hexToRgba(statusColor, 0.18),
+                        color: statusColor,
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase"
                     >
-                      <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
-                      {meta.label}
+                      {getStatusIcon(effStatus, 'w-3 h-3')}
+                      {statusMeta.label}
                     </span>
                   </div>
                   <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
@@ -1027,9 +1311,9 @@ export const TableManagementScreen: React.FC = () => {
                   )}
                 </div>
 
-                {/* Admin Edit & Delete */}
+                {/* Admin Edit, Disable/Enable & Delete */}
                 {canManageTables && (
-                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-2">
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-3 gap-2">
                     <button
                       type="button"
                       onClick={() => {
@@ -1039,14 +1323,28 @@ export const TableManagementScreen: React.FC = () => {
                       }}
                       className="py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      <Edit3 className="w-3.5 h-3.5" /> Edit Table
+                      <Edit3 className="w-3.5 h-3.5" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = toggleTableDisabled(detailTable.id, !detailTable.disabled);
+                        if (!res.ok) showToast(res.error || 'Could not update table.', 'error');
+                      }}
+                      className={`py-2 rounded-xl border font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                        detailTable.disabled
+                          ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                          : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      <Lock className="w-3.5 h-3.5" /> {detailTable.disabled ? 'Enable' : 'Disable'}
                     </button>
                     <button
                       type="button"
                       onClick={() => handleRequestDelete(detailTable)}
                       className="py-2 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" /> Delete Table
+                      <Trash2 className="w-3.5 h-3.5" /> Delete
                     </button>
                   </div>
                 )}
@@ -1322,14 +1620,202 @@ export const TableManagementScreen: React.FC = () => {
                     }
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900"
                   >
-                    <option value="available">Available</option>
-                    <option value="reserved">Reserved</option>
-                    <option value="cleaning">Cleaning</option>
+                    <option value="available">Available (Green)</option>
+                    <option value="reserved">Reserved (Blue)</option>
+                    <option value="cleaning">Cleaning (Purple)</option>
+                    <option value="out_of_service">Out of Service (Grey)</option>
+                    <option value="vip">VIP (Gold)</option>
                     {editModal.mode === 'edit' && getUnpaidOrders(editModal.table).length > 0 && (
-                      <option value="occupied">Occupied</option>
+                      <>
+                        <option value="occupied">Occupied (Red)</option>
+                        <option value="waiting_payment">Waiting for Payment (Orange)</option>
+                      </>
                     )}
                   </select>
                 </label>
+              </div>
+
+              {/* Shape, Size, Seating Style & Custom Color */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">Shape</span>
+                  <select
+                    value={editModal.table.shape || 'square'}
+                    onChange={(e) => {
+                      const sh = e.target.value as TableShape;
+                      setEditModal({
+                        ...editModal,
+                        table: { ...editModal.table, shape: sh, isVip: sh === 'vip' ? true : editModal.table.isVip },
+                      });
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                  >
+                    {TABLE_SHAPE_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">Size</span>
+                  <select
+                    value={editModal.table.size || 'md'}
+                    onChange={(e) =>
+                      setEditModal({
+                        ...editModal,
+                        table: {
+                          ...editModal.table,
+                          size: e.target.value as TableSize,
+                          width: undefined,
+                          height: undefined,
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                  >
+                    <option value="sm">Small</option>
+                    <option value="md">Medium</option>
+                    <option value="lg">Large</option>
+                    <option value="xl">Extra Large</option>
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">Seating</span>
+                  <select
+                    value={editModal.table.seatingStyle || 'standard'}
+                    onChange={(e) =>
+                      setEditModal({
+                        ...editModal,
+                        table: {
+                          ...editModal.table,
+                          seatingStyle: e.target.value as 'standard' | 'booth' | 'lounge' | 'bar',
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs"
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="booth">Booth</option>
+                    <option value="lounge">Lounge</option>
+                    <option value="bar">Bar</option>
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">Color</span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="color"
+                      value={editModal.table.customColor || layoutConfig.statusColors[editModal.table.status] || '#10B981'}
+                      onChange={(e) =>
+                        setEditModal({
+                          ...editModal,
+                          table: { ...editModal.table, customColor: e.target.value },
+                        })
+                      }
+                      className="w-10 h-9 rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer bg-transparent"
+                    />
+                    {editModal.table.customColor && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditModal({ ...editModal, table: { ...editModal.table, customColor: undefined } })
+                        }
+                        className="text-[10px] text-blue-500 hover:underline cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </label>
+              </div>
+
+              {/* VIP toggle, Rotation & Custom Table Icon Upload */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3">
+                <div className="space-y-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editModal.table.isVip)}
+                      onChange={(e) =>
+                        setEditModal({
+                          ...editModal,
+                          table: { ...editModal.table, isVip: e.target.checked },
+                        })
+                      }
+                      className="accent-amber-500 w-4 h-4"
+                    />
+                    <Crown className="w-3.5 h-3.5 text-amber-500" />
+                    <span>Mark as VIP Table</span>
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[10.5px] font-semibold text-slate-500">
+                      Rotation: {Number(editModal.table.rotation) || 0}°
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={345}
+                      step={15}
+                      value={Number(editModal.table.rotation) || 0}
+                      onChange={(e) =>
+                        setEditModal({
+                          ...editModal,
+                          table: { ...editModal.table, rotation: Number(e.target.value) },
+                        })
+                      }
+                      className="w-full"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-center overflow-hidden shrink-0">
+                    {editModal.table.iconUrl ? (
+                      <img src={editModal.table.iconUrl} alt="Table icon" className="w-full h-full object-cover" />
+                    ) : (
+                      <ImagePlus className="w-5 h-5 text-slate-400" />
+                    )}
+                  </div>
+                  <div className="space-y-1 min-w-0">
+                    <input
+                      ref={iconFileInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        try {
+                          const dataUrl = await resizeTableIconFile(file);
+                          setEditModal((prev) =>
+                            prev ? { ...prev, table: { ...prev.table, iconUrl: dataUrl } } : prev
+                          );
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : 'Icon upload failed.', 'error');
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => iconFileInputRef.current?.click()}
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Upload Icon
+                    </button>
+                    {editModal.table.iconUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditModal({ ...editModal, table: { ...editModal.table, iconUrl: undefined } })
+                        }
+                        className="ml-2 text-[10.5px] text-rose-500 hover:underline cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                    <div className="text-[10px] text-slate-500">Auto-optimized PNG icon</div>
+                  </div>
+                </div>
               </div>
 
               <label className="block space-y-1">
@@ -1604,6 +2090,31 @@ export const TableManagementScreen: React.FC = () => {
           onClose={() => setPayTable(null)}
         />
       )}
+
+      {/* ================= CUSTOMIZE FLOOR DESIGN DRAWER ================= */}
+      <TableCustomizeDrawer
+        open={customizeOpen}
+        onClose={() => setCustomizeOpen(false)}
+        layoutConfig={layoutConfig}
+        templates={tableTemplates || []}
+        canManageTables={canManageTables}
+        onUpdateConfig={(patch) => {
+          const res = updateTableLayoutConfig(patch);
+          if (!res.ok) showToast(res.error || 'Could not update design.', 'error');
+        }}
+        onSaveTemplate={(name) => {
+          const res = saveTableLayoutTemplate(name);
+          if (!res.ok) showToast(res.error || 'Could not save template.', 'error');
+        }}
+        onApplyTemplate={(tplId) => {
+          const res = applyTableLayoutTemplate(tplId);
+          if (!res.ok) showToast(res.error || 'Could not apply template.', 'error');
+        }}
+        onDeleteTemplate={(tplId) => {
+          const res = deleteTableLayoutTemplate(tplId);
+          if (!res.ok) showToast(res.error || 'Could not delete template.', 'error');
+        }}
+      />
     </div>
   );
 };

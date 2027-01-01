@@ -10,6 +10,7 @@ import {
   LogOut,
   Moon,
   Printer,
+  RefreshCw,
   Settings,
   ShoppingBag,
   Sun,
@@ -41,6 +42,8 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
     currentStaff,
     cloudUser,
     cloudSyncActive,
+    realtimeStatus,
+    lastSyncedAt,
     navigate,
     logoutStaff,
     updateSettings,
@@ -48,6 +51,7 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
     showToast,
     liveUpdateBanner,
     dismissLiveUpdateBanner,
+    applyPendingBuildUpdate,
   } = usePOS();
   const [notifOpen, setNotifOpen] = useState(false);
 
@@ -124,6 +128,47 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
 
           {/* Utility controls */}
           <div className="flex items-center gap-2 shrink-0">
+            <span
+              data-testid="sync-status-indicator"
+              title={
+                lastSyncedAt
+                  ? `Last synced: ${new Date(lastSyncedAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}`
+                  : realtimeStatus === 'online'
+                  ? 'Connected to shared database'
+                  : realtimeStatus === 'syncing'
+                  ? 'Synchronizing changes...'
+                  : 'Offline — will auto-reconnect'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap ${
+                realtimeStatus === 'online'
+                  ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                  : realtimeStatus === 'syncing'
+                  ? 'border-blue-500/35 bg-blue-500/15 text-blue-300'
+                  : 'border-rose-500/35 bg-rose-500/15 text-rose-300'
+              }`}
+            >
+              {realtimeStatus === 'syncing' ? (
+                <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+              ) : (
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    realtimeStatus === 'online' ? 'bg-emerald-400' : 'bg-rose-400'
+                  }`}
+                />
+              )}
+              <span>
+                {realtimeStatus === 'online'
+                  ? 'Online'
+                  : realtimeStatus === 'syncing'
+                  ? 'Synchronizing'
+                  : 'Offline'}
+              </span>
+            </span>
+
             <button
               type="button"
               onClick={handleCloudAuth}
@@ -223,15 +268,28 @@ export const AppShell: React.FC<{ children: React.ReactNode; title?: string; hid
           className="no-print bg-emerald-600 text-white px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
         >
           <span className="font-semibold">
-            Live update v{liveUpdateBanner.version} applied automatically: {liveUpdateBanner.summary}
+            {liveUpdateBanner.isBuildUpdate
+              ? liveUpdateBanner.summary
+              : `Live update v${liveUpdateBanner.version} applied automatically: ${liveUpdateBanner.summary}`}
           </span>
-          <button
-            type="button"
-            onClick={dismissLiveUpdateBanner}
-            className="px-2.5 py-0.5 rounded bg-white/20 hover:bg-white/30 font-bold cursor-pointer"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2">
+            {liveUpdateBanner.isBuildUpdate && (
+              <button
+                type="button"
+                onClick={() => void applyPendingBuildUpdate(true)}
+                className="px-3 py-0.5 rounded bg-white text-emerald-700 hover:bg-emerald-50 font-bold cursor-pointer"
+              >
+                Apply Now
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={dismissLiveUpdateBanner}
+              className="px-2.5 py-0.5 rounded bg-white/20 hover:bg-white/30 font-bold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 

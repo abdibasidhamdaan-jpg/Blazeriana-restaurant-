@@ -19,17 +19,97 @@ import { TableManagementScreen } from './components/screens/TableManagementScree
 import { ViewPrintScreen } from './components/screens/ViewPrintScreen';
 import { WelcomeDashboard } from './components/screens/WelcomeDashboard';
 import { POSProvider, usePOS } from './context/POSContext';
+import {
+  ADMIN_TAB_STORAGE_KEY,
+  isScreenDisabledByAdmin,
+  isSystemLinkActive,
+  parseLinkFromLocation,
+  PENDING_LINK_STORAGE_KEY,
+} from './lib/appSharing';
+import { extractQrTokenFromSearch, validateScannedQrToken } from './lib/qrAccess';
 
 const POSRouter: React.FC = () => {
   const {
     state,
+    currentStaff,
     screen,
+    navigate,
     receiptOrder,
     setReceiptOrder,
     activeIssuedReceipt,
     setActiveIssuedReceipt,
+    showToast,
     toast,
   } = usePOS();
+
+  const [scannedQrToken] = React.useState<string>(() =>
+    typeof window !== 'undefined' ? extractQrTokenFromSearch(window.location.search) : ''
+  );
+  const [qrNoticeDismissed, setQrNoticeDismissed] = React.useState(false);
+
+  const qrValidation = React.useMemo(
+    () => validateScannedQrToken(scannedQrToken, state.settings.appSharing?.qrAccess),
+    [scannedQrToken, state.settings.appSharing?.qrAccess]
+  );
+
+  React.useEffect(() => {
+    if (!scannedQrToken || typeof window === 'undefined') return;
+    // Strip ?qr= after reading so refreshes keep a clean URL and never alter session state
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('qr');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // ignore history errors
+    }
+  }, [scannedQrToken]);
+
+  const deepLinkHandledRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || deepLinkHandledRef.current) return;
+    const def = parseLinkFromLocation(window.location.pathname, window.location.search);
+    if (!def) return;
+    deepLinkHandledRef.current = true;
+
+    // Normalize legacy ?link= URLs to clean paths (e.g. /cafe, /kitchen, /cashier)
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('link');
+      url.searchParams.delete('panel');
+      const targetPath = def.path || '/';
+      window.history.replaceState({}, '', targetPath + (url.search ? url.search : ''));
+    } catch {
+      // ignore history errors
+    }
+
+    if (!currentStaff) {
+      if (def.id !== 'main' && def.id !== 'staff') {
+        try {
+          sessionStorage.setItem(PENDING_LINK_STORAGE_KEY, def.id);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      navigate('login');
+      return;
+    }
+
+    const active = isSystemLinkActive(state.settings.appSharing, def.id);
+    if (!active && currentStaff.role !== 'admin') {
+      showToast(`${def.label.replace(' URL', '')} is currently disabled by Admin.`, 'error');
+      return;
+    }
+
+    if (def.targetScreen === 'admin' && def.targetAdminTab) {
+      try {
+        localStorage.setItem(ADMIN_TAB_STORAGE_KEY, def.targetAdminTab);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    navigate(def.targetScreen);
+  }, [currentStaff, navigate, showToast, state.settings.appSharing]);
 
   const [verifyParams] = React.useState<{ receipt: string; tx: string; code: string } | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -49,7 +129,43 @@ const POSRouter: React.FC = () => {
     );
   }, [state.issuedReceipts, verifyParams]);
 
+  const currentAdminTab = React.useMemo(() => {
+    try {
+      return localStorage.getItem(ADMIN_TAB_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  }, [screen]);
+
+  const sectionDisabledForCurrentUser =
+    currentStaff?.role !== 'admin' &&
+    isScreenDisabledByAdmin(state.settings.appSharing, screen, currentAdminTab);
+
   const renderScreen = () => {
+    if (sectionDisabledForCurrentUser) {
+      return (
+        <AppShell>
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="max-w-md w-full rounded-2xl border border-amber-400/40 bg-white dark:bg-[#111C35] p-6 text-center space-y-4 shadow-xl">
+              <div className="font-display font-bold text-lg text-slate-900 dark:text-white">
+                Section Temporarily Disabled
+              </div>
+              <p className="text-sm text-slate-600 dark:text-slate-400">
+                Access to this section has been turned off by the Administrator in App Sharing & Links.
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate('welcome')}
+                className="btn-pos-gradient px-5 py-2.5 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Return to Dashboard
+              </button>
+            </div>
+          </div>
+        </AppShell>
+      );
+    }
+
     switch (screen) {
       case 'login':
         return <StaffLoginScreen />;
@@ -191,6 +307,28 @@ const POSRouter: React.FC = () => {
               className="btn-pos-gradient w-full py-2.5 rounded-xl text-xs font-bold cursor-pointer"
             >
               Close Verification
+            </button>
+          </div>
+        </div>
+      )}
+      {!qrValidation.valid && !qrNoticeDismissed && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl border border-amber-400/40 bg-white dark:bg-[#111C35] p-6 text-center space-y-4 shadow-2xl">
+            <h3 className="font-display font-bold text-lg text-slate-900 dark:text-white">
+              QR Code Updated
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              This QR code has been replaced by the Administrator. Please scan the latest QR code from the Admin Dashboard or sign in directly if you are authorized.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setQrNoticeDismissed(true);
+                if (!currentStaff) navigate('login');
+              }}
+              className="btn-pos-gradient w-full py-2.5 rounded-xl text-xs font-bold cursor-pointer"
+            >
+              Continue to Login Page
             </button>
           </div>
         </div>

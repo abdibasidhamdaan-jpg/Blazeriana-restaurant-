@@ -31,7 +31,12 @@ export const WelcomeDashboard: React.FC = () => {
     hasUnpaidOrder(tb.id, tb.number, tb.currentOrderId)
   ).length;
   const availableTables = tables.filter(
-    (tb) => !hasUnpaidOrder(tb.id, tb.number, tb.currentOrderId) && tb.status !== 'reserved' && tb.status !== 'cleaning'
+    (tb) =>
+      !hasUnpaidOrder(tb.id, tb.number, tb.currentOrderId) &&
+      tb.status !== 'reserved' &&
+      tb.status !== 'cleaning' &&
+      tb.status !== 'out_of_service' &&
+      tb.status !== 'waiting_payment'
   ).length;
 
   const canAccessCentral =

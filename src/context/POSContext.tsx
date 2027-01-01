@@ -10,8 +10,19 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  where,
 } from 'firebase/firestore';
+import {
+  applyBuildUpdateAndReload,
+  BuildManifest,
+  CacheHealthInfo,
+  canSafelyAutoRefresh,
+  fetchRemoteBuildManifest,
+  getClientBuildInfo,
+  inspectCacheAndSWHealth,
+  isCheckoutModalOpen,
+  isNewerBuildAvailable,
+  purgeOutdatedAppCaches,
+} from '../lib/liveUpdateClient';
 import {
   ActiveTerminal,
   AIBuilderMessage,
@@ -55,8 +66,35 @@ import {
   Station,
   Supplier,
   SystemNotification,
+  TableDraftCart,
+  TableLayoutConfig,
+  TableLayoutTemplate,
   TableStatus,
 } from '../types/pos';
+import {
+  ADMIN_TAB_STORAGE_KEY,
+  AppSharingConfig,
+  getSystemLinkById,
+  isSystemLinkActive,
+  normalizeAppSharingConfig,
+  PENDING_LINK_STORAGE_KEY,
+} from '../lib/appSharing';
+import {
+  ConnectedDeviceRecord,
+  detectDeviceInfo,
+} from '../lib/deviceRegistry';
+import {
+  applyTemplateToTables,
+  buildLayoutTemplate,
+  DEFAULT_TABLE_LAYOUT_CONFIG,
+  ensure99Tables,
+  normalizeTableLayoutConfig,
+} from '../lib/tableDesign';
+import {
+  mergeSharedState,
+  SHARED_WORKSPACE_ID,
+  type SharedPOSStatePayload,
+} from '../lib/sharedSync';
 import {
   buildIssuedReceiptFromOrders,
   formatBillNumber,
@@ -154,6 +192,9 @@ interface PersistedPOSState {
   receiptSeq: number;
   billSeq: number;
   tableSections: string[];
+  tableLayoutConfig: TableLayoutConfig;
+  tableTemplates: TableLayoutTemplate[];
+  tableDrafts: Record<string, TableDraftCart>;
   mediaAssets: MediaAsset[];
   appVersion: string;
   customModules: CustomDashboardModule[];
@@ -229,6 +270,9 @@ function defaultState(): PersistedPOSState {
     receiptSeq: 1,
     billSeq: 1,
     tableSections: [...DEFAULT_TABLE_SECTIONS],
+    tableLayoutConfig: { ...DEFAULT_TABLE_LAYOUT_CONFIG },
+    tableTemplates: [],
+    tableDrafts: {},
     mediaAssets: [],
     appVersion: DEFAULT_APP_VERSION,
     customModules: [],
@@ -309,6 +353,18 @@ function loadInitialState(): PersistedPOSState {
           ...(parsed.tables || base.tables).map((t) => t.section).filter(Boolean),
         ])
       ),
+      tableLayoutConfig: normalizeTableLayoutConfig(parsed.tableLayoutConfig),
+      tableTemplates: Array.isArray(parsed.tableTemplates) ? parsed.tableTemplates.slice(0, 30) : [],
+      tableDrafts:
+        parsed.tableDrafts && typeof parsed.tableDrafts === 'object'
+          ? (parsed.tableDrafts as Record<string, TableDraftCart>)
+          : {},
+      tables: (() => {
+        const rawTables = Array.isArray(parsed.tables) ? parsed.tables : base.tables;
+        if (mergedSettings.tables99Initialized || rawTables.length >= 99) return rawTables;
+        mergedSettings.tables99Initialized = true;
+        return ensure99Tables(rawTables);
+      })(),
       mediaAssets: Array.isArray(parsed.mediaAssets) ? parsed.mediaAssets : [],
       appVersion: typeof parsed.appVersion === 'string' && parsed.appVersion.trim() ? parsed.appVersion : DEFAULT_APP_VERSION,
       customModules: Array.isArray(parsed.customModules) ? parsed.customModules : [],
@@ -378,8 +434,50 @@ interface POSContextValue {
   viewPrintUnlocked: boolean;
   openShift: CashierShift | null;
   connectedTerminalsCount: number;
-  liveUpdateBanner: { version: string; summary: string; at: string } | null;
+  connectedDevicesCount: number;
+  connectedDevicesList: ConnectedDeviceRecord[];
+  currentDeviceId: string;
+  refreshDevices: () => Promise<void>;
+  setDeviceBlocked: (deviceId: string, revoked: boolean) => Promise<boolean>;
+  sharedWorkspaceId: string;
+  sharedRevision: number;
+  sharedSyncMode: 'cloud+live' | 'live-hub' | 'offline';
+  realtimeStatus: 'online' | 'syncing' | 'offline';
+  lastSyncedAt: string | null;
+  logoMeta: {
+    logoUrl: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    originalName: string;
+    updatedAt: string;
+    updatedBy?: string;
+    removedAt?: string;
+    maxLogoSizeMb: number;
+  };
+  uploadPermanentLogo: (
+    file: File,
+    onProgress?: (percent: number) => void
+  ) => Promise<{ ok: boolean; error?: string; logoUrl?: string }>;
+  removePermanentLogo: () => Promise<{ ok: boolean; error?: string }>;
+  updateLogoStorageLimit: (maxMb: number) => Promise<{ ok: boolean; error?: string }>;
+  liveUpdateBanner: { version: string; summary: string; at: string; isBuildUpdate?: boolean; buildId?: string } | null;
   dismissLiveUpdateBanner: () => void;
+  liveUpdateStatus: {
+    clientBuildId: string;
+    clientBuiltAt: string;
+    clientVersion: string;
+    remoteManifest: BuildManifest | null;
+    updateAvailable: boolean;
+    checkState: 'idle' | 'checking' | 'up_to_date' | 'update_available' | 'error';
+    lastCheckedAt: string | null;
+    lastError: string | null;
+    cacheHealth: CacheHealthInfo;
+  };
+  checkForLiveUpdates: () => Promise<void>;
+  applyPendingBuildUpdate: (force?: boolean) => Promise<void>;
+  broadcastCacheRefreshAllDevices: () => Promise<{ ok: boolean; error?: string; connectedTerminals?: number }>;
+  restoreLastWorkingServerRelease: (reason?: string) => Promise<{ ok: boolean; error?: string; version?: string }>;
   navigate: (screen: ScreenId) => void;
   setSelectedTableId: (id: string | null) => void;
   setReceiptOrder: (order: Order | null) => void;
@@ -414,11 +512,23 @@ interface POSContextValue {
   addTableSection: (name: string) => ActionResult;
   renameTableSection: (oldName: string, newName: string) => ActionResult;
   deleteTableSection: (name: string) => ActionResult;
+  updateTableLayoutConfig: (patch: Partial<TableLayoutConfig>) => ActionResult;
+  saveTableLayoutTemplate: (name: string) => ActionResult;
+  applyTableLayoutTemplate: (templateId: string) => ActionResult;
+  deleteTableLayoutTemplate: (templateId: string) => ActionResult;
+  updateTablePositionAndSize: (
+    tableId: string,
+    geom: { x?: number; y?: number; width?: number; height?: number; rotation?: number }
+  ) => void;
   setTableStatus: (tableId: string, status: TableStatus) => void;
   assignWaiterToTable: (tableId: string, waiterId: string | null) => void;
   transferTable: (fromTableId: string, toTableId: string) => ActionResult;
   mergeTables: (primaryTableId: string, mergeTableId: string) => ActionResult;
   splitTable: (primaryTableId: string) => void;
+  toggleTableDisabled: (tableId: string, disabled: boolean) => ActionResult;
+  saveTableDraftCart: (tableId: string, draft: Omit<TableDraftCart, 'tableId' | 'updatedAt'>) => void;
+  clearTableDraftCart: (tableId: string) => void;
+  ensureAll99Tables: () => ActionResult;
   upsertCategory: (cat: MenuCategory) => void;
   deleteCategory: (catId: string) => void;
   upsertMenuItem: (item: MenuItem) => void;
@@ -505,12 +615,84 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [viewPrintUnlocked, setViewPrintUnlocked] = useState(bootstrap.restored.viewPrintUnlocked);
   const [localSyncTick, setLocalSyncTick] = useState(0);
   const [connectedTerminalsCount, setConnectedTerminalsCount] = useState(1);
+  const [connectedDevicesCount, setConnectedDevicesCount] = useState(1);
+  const [connectedDevicesList, setConnectedDevicesList] = useState<ConnectedDeviceRecord[]>([]);
+  const [sharedRevision, setSharedRevision] = useState(0);
+  const [sharedHubConnected, setSharedHubConnected] = useState(false);
+  const [realtimeStatus, setRealtimeStatus] = useState<'online' | 'syncing' | 'offline'>(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'syncing'
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [logoMeta, setLogoMeta] = useState<{
+    logoUrl: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    originalName: string;
+    updatedAt: string;
+    updatedBy?: string;
+    removedAt?: string;
+    maxLogoSizeMb: number;
+  }>({
+    logoUrl: bootstrap.initial.settings.logoDataUrl || '',
+    fileName: bootstrap.initial.settings.logoStoragePath || '',
+    mimeType: bootstrap.initial.settings.logoMimeType || '',
+    sizeBytes: bootstrap.initial.settings.logoSizeBytes || 0,
+    originalName: bootstrap.initial.settings.logoOriginalName || '',
+    updatedAt: bootstrap.initial.settings.logoUpdatedAt || '',
+    removedAt: bootstrap.initial.settings.logoRemovedAt,
+    maxLogoSizeMb: bootstrap.initial.settings.maxLogoSizeMb || 25,
+  });
   const [liveUpdateBanner, setLiveUpdateBanner] = useState<{
     version: string;
     summary: string;
     at: string;
+    isBuildUpdate?: boolean;
+    buildId?: string;
   } | null>(null);
   const dismissLiveUpdateBanner = useCallback(() => setLiveUpdateBanner(null), []);
+  const clientBuildRef = useRef(getClientBuildInfo());
+  const [liveUpdateStatus, setLiveUpdateStatus] = useState<{
+    clientBuildId: string;
+    clientBuiltAt: string;
+    clientVersion: string;
+    remoteManifest: BuildManifest | null;
+    updateAvailable: boolean;
+    checkState: 'idle' | 'checking' | 'up_to_date' | 'update_available' | 'error';
+    lastCheckedAt: string | null;
+    lastError: string | null;
+    cacheHealth: CacheHealthInfo;
+  }>({
+    clientBuildId: clientBuildRef.current.buildId,
+    clientBuiltAt: clientBuildRef.current.builtAt,
+    clientVersion: clientBuildRef.current.version,
+    remoteManifest: null,
+    updateAvailable: false,
+    checkState: 'idle',
+    lastCheckedAt: null,
+    lastError: null,
+    cacheHealth: { supported: false, cacheNames: [], cacheCount: 0, swStatus: 'unsupported' },
+  });
+
+  const deviceIdRef = useRef<string>('');
+  if (!deviceIdRef.current) {
+    try {
+      const existing = localStorage.getItem('my_restaurant_pos_device_id');
+      if (existing) {
+        deviceIdRef.current = existing;
+      } else {
+        const created = `dev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        localStorage.setItem('my_restaurant_pos_device_id', created);
+        deviceIdRef.current = created;
+      }
+    } catch {
+      deviceIdRef.current = `dev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+  }
+  const sharedHubHydratedRef = useRef(false);
+  const sharedHubRevisionRef = useRef(0);
+  const sharedHubPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const allowDeletesForKeysRef = useRef<Set<string>>(new Set());
 
   const channelRef = useRef<BroadcastChannel | null>(null);
   const processedPaymentKeys = useRef<Set<string>>(new Set(loadPaymentKeys()));
@@ -605,6 +787,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (prev.categories !== next.categories) changed.push('categories_bundle');
     if (prev.staff !== next.staff) changed.push('staff_bundle');
     if (prev.tableSections !== next.tableSections) changed.push('table_sections');
+    if (prev.tableLayoutConfig !== next.tableLayoutConfig || prev.tableTemplates !== next.tableTemplates) {
+      changed.push('table_layout_bundle');
+    }
     if (prev.issuedReceipts !== next.issuedReceipts) changed.push('issued_receipts');
     if (prev.printHistory !== next.printHistory) changed.push('print_history');
     if (prev.auditLogs !== next.auditLogs) changed.push('audit_logs_bundle');
@@ -692,43 +877,57 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return unsub;
   }, []);
 
-  // Real-time Firestore listener when signed in with verified Google account
+  // Real-time Firestore listener on the ONE canonical shared workspace (/workspaces/main)
   useEffect(() => {
     if (!authReady || !cloudUser || !cloudUser.emailVerified) {
       setCloudSyncActive(false);
       return;
     }
-    const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
-    const tenantDocRef = doc(db, 'tenants', tenantId);
+    const workspaceId = SHARED_WORKSPACE_ID;
+    const workspaceDocRef = doc(db, 'workspaces', workspaceId);
     let active = true;
 
     const pushInitialIfMissing = async () => {
       try {
-        const s = stateRef.current.settings;
-        await setDoc(
-          tenantDocRef,
-          {
-            ownerUid: cloudUser.uid,
-            restaurantName: s.restaurantName.slice(0, 120),
-            appName: s.appName.slice(0, 80),
-            location: s.location.slice(0, 160),
-            phone: s.phone.slice(0, 40),
-            currency: s.currency,
-            exchangeRate: s.exchangeRate,
-            taxRate: s.taxRate,
-            language: ['en', 'so', 'ar'].includes(s.language) ? s.language : 'en',
-            themeId: s.themeId,
-            darkMode: s.darkMode,
-            receiptHeader: s.receiptHeader.slice(0, 240),
-            receiptFooter: s.receiptFooter.slice(0, 240),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
+        const existingSnap = await getDoc(workspaceDocRef);
+        if (!existingSnap.exists()) {
+          // One-time safe check: seed from current state (or legacy tenant if available)
+          let seedSettings = stateRef.current.settings;
+          try {
+            const legacyTenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+            const legacySnap = await getDoc(doc(db, 'tenants', legacyTenantId));
+            if (legacySnap.exists()) {
+              const ld = legacySnap.data() as Partial<RestaurantSettings>;
+              seedSettings = { ...seedSettings, ...ld };
+            }
+          } catch {
+            // Legacy tenant may not exist
+          }
+          await setDoc(
+            workspaceDocRef,
+            {
+              ownerUid: cloudUser.uid,
+              restaurantName: seedSettings.restaurantName.slice(0, 120),
+              appName: seedSettings.appName.slice(0, 80),
+              location: seedSettings.location.slice(0, 160),
+              phone: seedSettings.phone.slice(0, 40),
+              currency: seedSettings.currency,
+              exchangeRate: seedSettings.exchangeRate,
+              taxRate: seedSettings.taxRate,
+              language: ['en', 'so', 'ar'].includes(seedSettings.language) ? seedSettings.language : 'en',
+              themeId: seedSettings.themeId,
+              darkMode: seedSettings.darkMode,
+              receiptHeader: seedSettings.receiptHeader.slice(0, 240),
+              receiptFooter: seedSettings.receiptFooter.slice(0, 240),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
         if (active) setCloudSyncActive(true);
       } catch (err) {
         try {
-          handleFirestoreError(err, OperationType.WRITE, `tenants/${tenantId}`);
+          handleFirestoreError(err, OperationType.WRITE, `workspaces/${workspaceId}`);
         } catch {
           // Handled safely without breaking terminal
         }
@@ -737,11 +936,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     pushInitialIfMissing();
 
-    const recordsQ = query(
-      collection(db, 'tenants', tenantId, 'records'),
-      where('ownerUid', '==', cloudUser.uid),
-      limit(50)
-    );
+    const recordsQ = query(collection(db, 'workspaces', workspaceId, 'records'), limit(50));
     const unsubRecords = onSnapshot(
       recordsQ,
       (snap) => {
@@ -961,7 +1156,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ...(typeof rPayload.phone === 'string' ? { phone: rPayload.phone } : {}),
                 ...(typeof rPayload.receiptHeader === 'string' ? { receiptHeader: rPayload.receiptHeader } : {}),
                 ...(typeof rPayload.receiptFooter === 'string' ? { receiptFooter: rPayload.receiptFooter } : {}),
-                ...(typeof rPayload.logoDataUrl === 'string' ? { logoDataUrl: rPayload.logoDataUrl } : {}),
+                ...(typeof rPayload.logoDataUrl === 'string' && rPayload.logoDataUrl.trim().length > 0
+                  ? { logoDataUrl: rPayload.logoDataUrl }
+                  : {}),
                 receiptConfig: {
                   ...getEffectiveReceiptConfig(prev.settings),
                   ...(rPayload.receiptConfig || {}),
@@ -970,6 +1167,17 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     ...(rPayload.receiptConfig?.fields || {}),
                   },
                 },
+              },
+            }));
+            markSyncedTs();
+          } else if (data.recordType === 'app_sharing_settings' && data.payload && typeof data.payload === 'object') {
+            if (!shouldReplace) return;
+            const normalizedSharing = normalizeAppSharingConfig(data.payload as Partial<AppSharingConfig>);
+            applyRemoteState((prev) => ({
+              ...prev,
+              settings: {
+                ...prev.settings,
+                appSharing: normalizedSharing,
               },
             }));
             markSyncedTs();
@@ -1005,6 +1213,26 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }));
               markSyncedTs();
             }
+          } else if (data.recordType === 'table_layout' && data.payload && typeof data.payload === 'object') {
+            const incomingLayout = data.payload as {
+              tableLayoutConfig?: Partial<TableLayoutConfig>;
+              tableTemplates?: TableLayoutTemplate[];
+            };
+            applyRemoteState((prev) => ({
+              ...prev,
+              tableLayoutConfig: incomingLayout.tableLayoutConfig
+                ? normalizeTableLayoutConfig({ ...prev.tableLayoutConfig, ...incomingLayout.tableLayoutConfig })
+                : prev.tableLayoutConfig,
+              tableTemplates: Array.isArray(incomingLayout.tableTemplates)
+                ? mergeByIdUpdatedAt(
+                    prev.tableTemplates,
+                    incomingLayout.tableTemplates,
+                    (tpl) => tpl.id,
+                    (tpl) => tpl.createdAt
+                  ).slice(0, 30)
+                : prev.tableTemplates,
+            }));
+            markSyncedTs();
           } else if (data.recordType === 'media_library' && Array.isArray(data.payload)) {
             applyRemoteState((prev) => ({
               ...prev,
@@ -1061,11 +1289,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     );
 
-    const auditQ = query(
-      collection(db, 'tenants', tenantId, 'auditLogs'),
-      where('ownerUid', '==', cloudUser.uid),
-      limit(100)
-    );
+    const auditQ = query(collection(db, 'workspaces', workspaceId, 'auditLogs'), limit(100));
     const unsubAudit = onSnapshot(
       auditQ,
       (snap) => {
@@ -1156,6 +1380,912 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [applyRemoteState]);
 
+  // ONE shared multi-device database sync hub (SSE + deterministic merge)
+  // Every phone, tablet, and computer opening the shared link connects to the same restaurant state.
+  useEffect(() => {
+    let active = true;
+    const deviceId = deviceIdRef.current;
+
+    const toSharedPayload = (s: PersistedPOSState): SharedPOSStatePayload => ({
+      settings: s.settings as unknown as Record<string, unknown>,
+      tableSections: s.tableSections,
+      tableLayoutConfig: s.tableLayoutConfig as unknown as Record<string, unknown>,
+      tableTemplates: s.tableTemplates as unknown as Array<{ id: string; [key: string]: unknown }>,
+      tableDrafts: s.tableDrafts as unknown as Record<string, { tableId: string; updatedAt?: string; [key: string]: unknown }>,
+      categories: s.categories as unknown as Array<{ id: string; [key: string]: unknown }>,
+      menu: s.menu as unknown as Array<{ id: string; [key: string]: unknown }>,
+      tables: s.tables as unknown as Array<{ id: string; [key: string]: unknown }>,
+      staff: s.staff as unknown as Array<{ id: string; [key: string]: unknown }>,
+      orders: s.orders as unknown as Array<{ id: string; [key: string]: unknown }>,
+      customers: s.customers as unknown as Array<{ id: string; [key: string]: unknown }>,
+      inventory: s.inventory as unknown as Array<{ id: string; [key: string]: unknown }>,
+      purchases: s.purchases as unknown as Array<{ id: string; [key: string]: unknown }>,
+      suppliers: s.suppliers as unknown as Array<{ id: string; [key: string]: unknown }>,
+      reservations: s.reservations as unknown as Array<{ id: string; [key: string]: unknown }>,
+      expenses: s.expenses as unknown as Array<{ id: string; [key: string]: unknown }>,
+      shifts: s.shifts as unknown as Array<{ id: string; [key: string]: unknown }>,
+      issuedReceipts: s.issuedReceipts as unknown as Array<{ id: string; [key: string]: unknown }>,
+      printHistory: s.printHistory as unknown as Array<{ id: string; [key: string]: unknown }>,
+      auditLogs: s.auditLogs as unknown as Array<{ id: string; [key: string]: unknown }>,
+      mediaAssets: s.mediaAssets as unknown as Array<{ id: string; [key: string]: unknown }>,
+      businessRules: s.businessRules as unknown as Record<string, unknown>,
+      deployments: s.deployments as unknown as Array<{ id: string; [key: string]: unknown }>,
+      appVersion: s.appVersion,
+      customModules: s.customModules as unknown as Array<{ id: string; [key: string]: unknown }>,
+      navigationOverrides: s.navigationOverrides as unknown as Record<string, unknown>,
+      appVersions: s.appVersions as unknown as Array<{ id: string; [key: string]: unknown }>,
+      orderSeq: s.orderSeq,
+      receiptSeq: s.receiptSeq,
+      billSeq: s.billSeq,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const applyIncomingSharedState = (remote: SharedPOSStatePayload, revision?: number) => {
+      if (!active || !remote || typeof remote !== 'object') return;
+      applyRemoteState((prev) => {
+          const merged = mergeSharedState(toSharedPayload(prev), remote);
+          const nextSettings = merged.settings
+            ? ({
+                ...prev.settings,
+                ...(merged.settings as Partial<RestaurantSettings>),
+                receiptConfig: {
+                  ...DEFAULT_RECEIPT_CONFIG,
+                  ...(prev.settings.receiptConfig || {}),
+                  ...(((merged.settings as Partial<RestaurantSettings>).receiptConfig) || {}),
+                  fields: {
+                    ...DEFAULT_RECEIPT_FIELDS,
+                    ...(prev.settings.receiptConfig?.fields || {}),
+                    ...(((merged.settings as Partial<RestaurantSettings>).receiptConfig?.fields) || {}),
+                  },
+                },
+              } as RestaurantSettings)
+            : prev.settings;
+          return {
+            ...prev,
+            settings: nextSettings,
+            tableSections:
+              Array.isArray(merged.tableSections) && merged.tableSections.length > 0
+                ? merged.tableSections
+                : prev.tableSections,
+            tableLayoutConfig: merged.tableLayoutConfig
+              ? normalizeTableLayoutConfig(merged.tableLayoutConfig as Partial<TableLayoutConfig>)
+              : prev.tableLayoutConfig,
+            tableTemplates: Array.isArray(merged.tableTemplates)
+              ? (merged.tableTemplates as unknown as TableLayoutTemplate[])
+              : prev.tableTemplates,
+            tableDrafts:
+              merged.tableDrafts && typeof merged.tableDrafts === 'object'
+                ? (merged.tableDrafts as unknown as Record<string, TableDraftCart>)
+                : prev.tableDrafts,
+            categories: Array.isArray(merged.categories) ? (merged.categories as unknown as MenuCategory[]) : prev.categories,
+            menu: Array.isArray(merged.menu) ? (merged.menu as unknown as MenuItem[]) : prev.menu,
+            tables: (() => {
+              const incomingTables = Array.isArray(merged.tables)
+                ? (merged.tables as unknown as RestaurantTable[])
+                : prev.tables;
+              if (nextSettings.tables99Initialized || incomingTables.length >= 99) {
+                return incomingTables;
+              }
+              return ensure99Tables(incomingTables);
+            })(),
+            staff: Array.isArray(merged.staff) ? (merged.staff as unknown as StaffMember[]) : prev.staff,
+            orders: Array.isArray(merged.orders) ? (merged.orders as unknown as Order[]) : prev.orders,
+            customers: Array.isArray(merged.customers) ? (merged.customers as unknown as Customer[]) : prev.customers,
+            inventory: Array.isArray(merged.inventory) ? (merged.inventory as unknown as InventoryItem[]) : prev.inventory,
+            purchases: Array.isArray(merged.purchases) ? (merged.purchases as unknown as PurchaseRecord[]) : prev.purchases,
+            suppliers: Array.isArray(merged.suppliers) ? (merged.suppliers as unknown as Supplier[]) : prev.suppliers,
+            reservations: Array.isArray(merged.reservations) ? (merged.reservations as unknown as Reservation[]) : prev.reservations,
+            expenses: Array.isArray(merged.expenses) ? (merged.expenses as unknown as ExpenseRecord[]) : prev.expenses,
+            shifts: Array.isArray(merged.shifts) ? (merged.shifts as unknown as CashierShift[]) : prev.shifts,
+            issuedReceipts: Array.isArray(merged.issuedReceipts) ? (merged.issuedReceipts as unknown as IssuedReceipt[]) : prev.issuedReceipts,
+            printHistory: Array.isArray(merged.printHistory) ? (merged.printHistory as unknown as PrintHistoryEntry[]) : prev.printHistory,
+            auditLogs: Array.isArray(merged.auditLogs) ? (merged.auditLogs as unknown as AuditLogEntry[]) : prev.auditLogs,
+            mediaAssets: Array.isArray(merged.mediaAssets) ? (merged.mediaAssets as unknown as MediaAsset[]) : prev.mediaAssets,
+            businessRules: merged.businessRules ? normalizeBusinessRules(merged.businessRules) : prev.businessRules,
+            deployments: Array.isArray(merged.deployments) ? (merged.deployments as unknown as DeploymentRecord[]) : prev.deployments,
+            appVersion: typeof merged.appVersion === 'string' && merged.appVersion ? merged.appVersion : prev.appVersion,
+            customModules: Array.isArray(merged.customModules) ? (merged.customModules as unknown as CustomDashboardModule[]) : prev.customModules,
+            navigationOverrides: merged.navigationOverrides
+              ? (merged.navigationOverrides as unknown as NavigationOverrides)
+              : prev.navigationOverrides,
+            appVersions: Array.isArray(merged.appVersions) ? (merged.appVersions as unknown as AppVersionSnapshot[]) : prev.appVersions,
+            orderSeq: Math.max(prev.orderSeq, Number(merged.orderSeq) || 0),
+            receiptSeq: Math.max(prev.receiptSeq, Number(merged.receiptSeq) || 0),
+            billSeq: Math.max(prev.billSeq, Number(merged.billSeq) || 0),
+          };
+      });
+      if (typeof revision === 'number') {
+        sharedHubRevisionRef.current = Math.max(sharedHubRevisionRef.current, revision);
+        setSharedRevision(sharedHubRevisionRef.current);
+      }
+    };
+
+    const sendDeviceHeartbeat = async (staffOverride?: StaffMember | null) => {
+      try {
+        const info = detectDeviceInfo(typeof navigator !== 'undefined' ? navigator.userAgent : '');
+        const activeStaff = staffOverride !== undefined ? staffOverride : currentStaffRef.current;
+        const res = await fetch('/api/shared-state/devices/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceId: deviceId,
+            name: info.name,
+            platform: info.platform,
+            browser: info.browser,
+            staffId: activeStaff?.id ?? null,
+            staffName: activeStaff?.name ?? null,
+            staffRole: activeStaff?.role ?? null,
+          }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { revoked?: boolean; connectedDevices?: number };
+        if (typeof data.connectedDevices === 'number') {
+          setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+        }
+        if (data.revoked) {
+          sessionMetaRef.current = { sessionId: null, loggedInAt: null };
+          currentStaffRef.current = null;
+          clearSession();
+          setCurrentStaff(null);
+          setScreen('login');
+          showToast('This device has been blocked by Admin. Please contact your Administrator.', 'error');
+        }
+      } catch {
+        // Ignore transient offline errors
+      }
+    };
+
+    const applyPermanentLogoMeta = (meta: {
+      logoUrl?: string;
+      fileName?: string;
+      mimeType?: string;
+      sizeBytes?: number;
+      originalName?: string;
+      updatedAt?: string;
+      updatedBy?: string;
+      removedAt?: string;
+      maxLogoSizeMb?: number;
+    }) => {
+      if (!active || !meta || typeof meta !== 'object') return;
+      const nextMeta = {
+        logoUrl: typeof meta.logoUrl === 'string' ? meta.logoUrl : '',
+        fileName: typeof meta.fileName === 'string' ? meta.fileName : '',
+        mimeType: typeof meta.mimeType === 'string' ? meta.mimeType : '',
+        sizeBytes: typeof meta.sizeBytes === 'number' ? meta.sizeBytes : 0,
+        originalName: typeof meta.originalName === 'string' ? meta.originalName : '',
+        updatedAt: typeof meta.updatedAt === 'string' ? meta.updatedAt : '',
+        updatedBy: typeof meta.updatedBy === 'string' ? meta.updatedBy : undefined,
+        removedAt: typeof meta.removedAt === 'string' ? meta.removedAt : undefined,
+        maxLogoSizeMb:
+          typeof meta.maxLogoSizeMb === 'number' && meta.maxLogoSizeMb >= 1
+            ? meta.maxLogoSizeMb
+            : 25,
+      };
+      setLogoMeta(nextMeta);
+      applyRemoteState((prev) => {
+        const metaUpdatedMs = Date.parse(nextMeta.updatedAt || '') || 0;
+        const metaRemovedMs = Date.parse(nextMeta.removedAt || '') || 0;
+        const prevRemovedMs = Date.parse(prev.settings.logoRemovedAt || '') || 0;
+        if (nextMeta.logoUrl && metaUpdatedMs >= metaRemovedMs) {
+          return {
+            ...prev,
+            settings: {
+              ...prev.settings,
+              logoDataUrl: nextMeta.logoUrl,
+              logoStoragePath: nextMeta.fileName,
+              logoMimeType: nextMeta.mimeType,
+              logoSizeBytes: nextMeta.sizeBytes,
+              logoOriginalName: nextMeta.originalName,
+              logoUpdatedAt: nextMeta.updatedAt,
+              logoRemovedAt: undefined,
+              maxLogoSizeMb: nextMeta.maxLogoSizeMb,
+            },
+          };
+        }
+        if (!nextMeta.logoUrl && metaRemovedMs > 0 && metaRemovedMs >= prevRemovedMs) {
+          return {
+            ...prev,
+            settings: {
+              ...prev.settings,
+              logoDataUrl: '',
+              logoStoragePath: '',
+              logoMimeType: '',
+              logoSizeBytes: 0,
+              logoOriginalName: '',
+              logoRemovedAt: nextMeta.removedAt,
+              maxLogoSizeMb: nextMeta.maxLogoSizeMb,
+            },
+          };
+        }
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            maxLogoSizeMb: nextMeta.maxLogoSizeMb,
+          },
+        };
+      });
+    };
+
+    const hydrateLogoMeta = async () => {
+      try {
+        const res = await fetch('/api/media/logo', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          logoUrl?: string;
+          fileName?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+          originalName?: string;
+          updatedAt?: string;
+          updatedBy?: string;
+          removedAt?: string;
+          maxLogoSizeMb?: number;
+        };
+        if (active && data.ok) {
+          applyPermanentLogoMeta(data);
+        }
+      } catch {
+        // Ignore transient offline errors
+      }
+    };
+
+    const hydrateFromSharedHub = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setRealtimeStatus('offline');
+        setSharedHubConnected(false);
+        return;
+      }
+      setRealtimeStatus('syncing');
+      try {
+        const res = await fetch('/api/shared-state', { cache: 'no-store' });
+        if (!res.ok) {
+          setRealtimeStatus('offline');
+          return;
+        }
+        const json = (await res.json()) as {
+          ok: boolean;
+          initialized?: boolean;
+          revision?: number;
+          connectedDevices?: number;
+          devices?: ConnectedDeviceRecord[];
+          logo?: {
+            logoUrl?: string;
+            fileName?: string;
+            mimeType?: string;
+            sizeBytes?: number;
+            originalName?: string;
+            updatedAt?: string;
+            updatedBy?: string;
+            removedAt?: string;
+            maxLogoSizeMb?: number;
+          };
+          state?: SharedPOSStatePayload | null;
+        };
+        if (!active || !json.ok) return;
+        setSharedHubConnected(true);
+        setRealtimeStatus('online');
+        setLastSyncedAt(new Date().toISOString());
+        if (typeof json.connectedDevices === 'number') {
+          setConnectedDevicesCount(Math.max(1, json.connectedDevices));
+        }
+        if (Array.isArray(json.devices)) {
+          setConnectedDevicesList(json.devices);
+        }
+        if (json.state) {
+          // Existing restaurant database found: hydrate immediately so new device continues where team left off!
+          applyIncomingSharedState(json.state, json.revision);
+        } else {
+          // First-ever boot of the shared workspace: seed it ONCE from initial state
+          const seedRes = await fetch('/api/shared-state/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              originDeviceId: deviceId,
+              actorRole: currentStaffRef.current?.role || 'system',
+              actorName: currentStaffRef.current?.name || 'System',
+              patch: toSharedPayload(stateRef.current),
+            }),
+          });
+          if (seedRes.ok) {
+            const seeded = (await seedRes.json()) as { revision?: number };
+            if (typeof seeded.revision === 'number') {
+              sharedHubRevisionRef.current = seeded.revision;
+              setSharedRevision(seeded.revision);
+            }
+          }
+        }
+        if (json.logo) {
+          applyPermanentLogoMeta(json.logo);
+        } else {
+          void hydrateLogoMeta();
+        }
+        sharedHubHydratedRef.current = true;
+        sendDeviceHeartbeat();
+      } catch {
+        setSharedHubConnected(false);
+        setRealtimeStatus('offline');
+      }
+    };
+
+    hydrateFromSharedHub();
+
+    let sseLive = false;
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource(`/api/shared-state/events?deviceId=${encodeURIComponent(deviceId)}`);
+      es.addEventListener('connected', (evt) => {
+        try {
+          sseLive = true;
+          const data = JSON.parse((evt as MessageEvent).data) as {
+            connectedDevices?: number;
+            revision?: number;
+            revoked?: boolean;
+            devices?: ConnectedDeviceRecord[];
+          };
+          setSharedHubConnected(true);
+          setRealtimeStatus('online');
+          setLastSyncedAt(new Date().toISOString());
+          if (typeof data.connectedDevices === 'number') {
+            setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+          }
+          if (Array.isArray(data.devices)) {
+            setConnectedDevicesList(data.devices);
+          }
+          if (data.revoked) {
+            sessionMetaRef.current = { sessionId: null, loggedInAt: null };
+            currentStaffRef.current = null;
+            clearSession();
+            setCurrentStaff(null);
+            setScreen('login');
+            showToast('This device has been blocked by Admin.', 'error');
+          }
+          // Re-hydrate immediately if server moved ahead while this device was sleeping/offline
+          if (typeof data.revision === 'number' && data.revision > sharedHubRevisionRef.current) {
+            hydrateFromSharedHub();
+          } else if (typeof data.revision === 'number') {
+            sharedHubRevisionRef.current = data.revision;
+            setSharedRevision(data.revision);
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      });
+      es.addEventListener('devices_count', (evt) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data) as { connectedDevices?: number };
+          if (typeof data.connectedDevices === 'number') {
+            setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+          }
+        } catch {
+          // Ignore
+        }
+      });
+      es.addEventListener('devices_updated', (evt) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data) as {
+            connectedDevices?: number;
+            devices?: ConnectedDeviceRecord[];
+          };
+          if (typeof data.connectedDevices === 'number') {
+            setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+          }
+          if (Array.isArray(data.devices)) {
+            setConnectedDevicesList(data.devices);
+          }
+        } catch {
+          // Ignore
+        }
+      });
+      es.addEventListener('device_revoked', (evt) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data) as { deviceId?: string };
+          if (data.deviceId === deviceId) {
+            sessionMetaRef.current = { sessionId: null, loggedInAt: null };
+            currentStaffRef.current = null;
+            clearSession();
+            setCurrentStaff(null);
+            setScreen('login');
+            showToast('This device has been disconnected by Admin.', 'error');
+          }
+        } catch {
+          // Ignore
+        }
+      });
+      es.addEventListener('logo_updated', (evt) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data) as {
+            logoUrl?: string;
+            fileName?: string;
+            mimeType?: string;
+            sizeBytes?: number;
+            originalName?: string;
+            updatedAt?: string;
+            updatedBy?: string;
+            removedAt?: string;
+            maxLogoSizeMb?: number;
+          };
+          applyPermanentLogoMeta(data);
+          setLastSyncedAt(new Date().toISOString());
+          setRealtimeStatus('online');
+        } catch {
+          // Ignore malformed event
+        }
+      });
+      es.addEventListener('shared_state_updated', (evt) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data) as {
+            revision?: number;
+            connectedDevices?: number;
+            originDeviceId?: string;
+            state?: SharedPOSStatePayload;
+          };
+          if (data.originDeviceId === deviceId) return;
+          setSharedHubConnected(true);
+          setRealtimeStatus('online');
+          setLastSyncedAt(new Date().toISOString());
+          if (typeof data.connectedDevices === 'number') {
+            setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+          }
+          if (data.state) {
+            applyIncomingSharedState(data.state, data.revision);
+          }
+        } catch {
+          // Ignore
+        }
+      });
+      es.onerror = () => {
+        sseLive = false;
+        setSharedHubConnected(false);
+        setRealtimeStatus('offline');
+      };
+    }
+
+    // Re-sync whenever mobile Chrome returns from sleep, tab focus, or network reconnect
+    const handleWakeSync = () => {
+      hydrateFromSharedHub();
+    };
+    const handleOffline = () => {
+      setRealtimeStatus('offline');
+      setSharedHubConnected(false);
+    };
+    window.addEventListener('online', handleWakeSync);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleWakeSync);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') handleWakeSync();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    // Fallback polling ONLY when SSE is temporarily disconnected (mobile carrier sleep / NAT drop)
+    const fallbackPollId = setInterval(() => {
+      if (!sseLive) {
+        hydrateFromSharedHub();
+      }
+    }, 8000);
+
+    return () => {
+      active = false;
+      es?.close();
+      clearInterval(fallbackPollId);
+      window.removeEventListener('online', handleWakeSync);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleWakeSync);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [applyRemoteState, showToast]);
+
+  // Push local mutations to the shared multi-device server hub (debounced 180ms — no racy drop guard)
+  useEffect(() => {
+    if (!sharedHubHydratedRef.current || localSyncTick === 0) return;
+    if (sharedHubPushTimerRef.current) clearTimeout(sharedHubPushTimerRef.current);
+    sharedHubPushTimerRef.current = setTimeout(async () => {
+      const s = stateRef.current;
+      const deleteKeys = Array.from(allowDeletesForKeysRef.current);
+      allowDeletesForKeysRef.current.clear();
+      setRealtimeStatus('syncing');
+      try {
+        const res = await fetch('/api/shared-state/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            originDeviceId: deviceIdRef.current,
+            actorRole: currentStaffRef.current?.role || 'staff',
+            actorName: currentStaffRef.current?.name || 'Terminal',
+            allowDeletesForKeys: deleteKeys.length > 0 ? deleteKeys : undefined,
+            patch: {
+              settings: s.settings,
+              tableSections: s.tableSections,
+              tableLayoutConfig: s.tableLayoutConfig,
+              tableTemplates: s.tableTemplates,
+              tableDrafts: s.tableDrafts,
+              categories: s.categories,
+              menu: s.menu,
+              tables: s.tables,
+              staff: s.staff,
+              orders: s.orders,
+              customers: s.customers,
+              inventory: s.inventory,
+              purchases: s.purchases,
+              suppliers: s.suppliers,
+              reservations: s.reservations,
+              expenses: s.expenses,
+              shifts: s.shifts,
+              issuedReceipts: s.issuedReceipts,
+              printHistory: s.printHistory,
+              auditLogs: s.auditLogs,
+              mediaAssets: s.mediaAssets,
+              businessRules: s.businessRules,
+              deployments: s.deployments,
+              appVersion: s.appVersion,
+              customModules: s.customModules,
+              navigationOverrides: s.navigationOverrides,
+              appVersions: s.appVersions,
+              orderSeq: s.orderSeq,
+              receiptSeq: s.receiptSeq,
+              billSeq: s.billSeq,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        });
+        if (res.status === 403) {
+          sessionMetaRef.current = { sessionId: null, loggedInAt: null };
+          currentStaffRef.current = null;
+          clearSession();
+          setCurrentStaff(null);
+          setScreen('login');
+          showToast('This device has been blocked by Admin. Access revoked.', 'error');
+          return;
+        }
+        if (res.ok) {
+          const data = (await res.json()) as { revision?: number; connectedDevices?: number };
+          setSharedHubConnected(true);
+          setRealtimeStatus('online');
+          setLastSyncedAt(new Date().toISOString());
+          if (typeof data.revision === 'number') {
+            sharedHubRevisionRef.current = Math.max(sharedHubRevisionRef.current, data.revision);
+            setSharedRevision(sharedHubRevisionRef.current);
+          }
+          if (typeof data.connectedDevices === 'number') {
+            setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+          }
+        } else {
+          setRealtimeStatus('offline');
+        }
+      } catch {
+        setSharedHubConnected(false);
+        setRealtimeStatus('offline');
+      }
+    }, 180);
+    return () => {
+      if (sharedHubPushTimerRef.current) clearTimeout(sharedHubPushTimerRef.current);
+    };
+  }, [localSyncTick, showToast]);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      const res = await fetch('/api/shared-state/devices', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        connectedDevices?: number;
+        devices?: ConnectedDeviceRecord[];
+      };
+      if (typeof data.connectedDevices === 'number') {
+        setConnectedDevicesCount(Math.max(1, data.connectedDevices));
+      }
+      if (Array.isArray(data.devices)) {
+        setConnectedDevicesList(data.devices);
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
+  const setDeviceBlocked = useCallback(
+    async (deviceId: string, revoked: boolean): Promise<boolean> => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        showToast('Only Admin can block or restore devices.', 'error');
+        return false;
+      }
+      try {
+        const res = await fetch('/api/shared-state/devices/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceId,
+            revoked,
+            actorRole: currentStaffRef.current.role,
+          }),
+        });
+        const data = (await res.json()) as { ok?: boolean; devices?: ConnectedDeviceRecord[]; error?: string };
+        if (!res.ok || !data.ok) {
+          showToast(data.error || 'Could not update device status.', 'error');
+          return false;
+        }
+        if (Array.isArray(data.devices)) setConnectedDevicesList(data.devices);
+        showToast(revoked ? 'Device blocked from shared workspace.' : 'Device access restored.', revoked ? 'info' : 'success');
+        return true;
+      } catch {
+        showToast('Network error while updating device status.', 'error');
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const uploadPermanentLogo = useCallback(
+    async (
+      file: File,
+      onProgress?: (percent: number) => void
+    ): Promise<{ ok: boolean; error?: string; logoUrl?: string }> => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        const msg = 'Only Admin can upload or replace the restaurant logo.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const maxMb = logoMeta.maxLogoSizeMb || stateRef.current.settings.maxLogoSizeMb || 25;
+      const lowerName = file.name.toLowerCase();
+      const allowedExt = /\.(png|jpg|jpeg|webp|svg)$/i.test(lowerName);
+      const allowedMime = [
+        'image/png',
+        'image/jpeg',
+        'image/jpg',
+        'image/webp',
+        'image/svg+xml',
+      ].includes((file.type || '').toLowerCase());
+      if (!allowedExt && !allowedMime) {
+        const msg = 'Unsupported format. Please upload PNG, JPG, JPEG, WEBP, or SVG.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      if (file.size === 0) {
+        const msg = 'Selected logo file is empty.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      if (file.size > maxMb * 1024 * 1024) {
+        const msg = `File exceeds the ${maxMb} MB limit. Increase the upload limit in Admin settings or choose a smaller image.`;
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      onProgress?.(5);
+
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            onProgress?.(Math.min(20, Math.round((ev.loaded / ev.total) * 20)));
+          }
+        };
+        reader.onload = () => {
+          if (typeof reader.result === 'string') resolve(reader.result);
+          else reject(new Error('Could not read logo file.'));
+        };
+        reader.onerror = () => reject(new Error('Could not read logo file.'));
+        reader.readAsDataURL(file);
+      }).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : 'Could not read logo file.';
+        showToast(msg, 'error');
+        return '';
+      });
+
+      if (!dataUrl) return { ok: false, error: 'Could not read logo file.' };
+
+      const payload = JSON.stringify({
+        dataUrl,
+        fileName: file.name,
+        mimeType: file.type || undefined,
+        actorRole: currentStaffRef.current.role,
+        actorName: currentStaffRef.current.name,
+      });
+
+      setRealtimeStatus('syncing');
+
+      return new Promise<{ ok: boolean; error?: string; logoUrl?: string }>((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/media/logo', true);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = 20 + Math.round((ev.loaded / ev.total) * 75);
+            onProgress?.(Math.min(95, pct));
+          }
+        };
+        xhr.onload = () => {
+          let json: {
+            ok?: boolean;
+            error?: string;
+            logoUrl?: string;
+            fileName?: string;
+            mimeType?: string;
+            sizeBytes?: number;
+            originalName?: string;
+            updatedAt?: string;
+            updatedBy?: string;
+            maxLogoSizeMb?: number;
+          } = {};
+          try {
+            json = JSON.parse(xhr.responseText || '{}');
+          } catch {
+            // Non-JSON error response
+          }
+          if (xhr.status >= 200 && xhr.status < 300 && json.ok && json.logoUrl) {
+            onProgress?.(100);
+            const nowIso = json.updatedAt || new Date().toISOString();
+            setLogoMeta((prev) => ({
+              ...prev,
+              logoUrl: json.logoUrl || '',
+              fileName: json.fileName || '',
+              mimeType: json.mimeType || '',
+              sizeBytes: json.sizeBytes || file.size,
+              originalName: json.originalName || file.name,
+              updatedAt: nowIso,
+              updatedBy: json.updatedBy || currentStaffRef.current?.name || 'Admin',
+              removedAt: undefined,
+              maxLogoSizeMb: json.maxLogoSizeMb || prev.maxLogoSizeMb,
+            }));
+            setState((prev) => ({
+              ...prev,
+              settings: {
+                ...prev.settings,
+                logoDataUrl: json.logoUrl || '',
+                logoStoragePath: json.fileName || '',
+                logoMimeType: json.mimeType || '',
+                logoSizeBytes: json.sizeBytes || file.size,
+                logoOriginalName: json.originalName || file.name,
+                logoUpdatedAt: nowIso,
+                logoRemovedAt: undefined,
+                maxLogoSizeMb: json.maxLogoSizeMb || prev.settings.maxLogoSizeMb,
+              },
+            }));
+            setRealtimeStatus('online');
+            setLastSyncedAt(nowIso);
+            showToast('Logo saved permanently & synced to all connected devices', 'success');
+            resolve({ ok: true, logoUrl: json.logoUrl });
+          } else {
+            const msg = json.error || `Upload failed (HTTP ${xhr.status}). Please retry.`;
+            setRealtimeStatus('online');
+            showToast(msg, 'error');
+            resolve({ ok: false, error: msg });
+          }
+        };
+        xhr.onerror = () => {
+          setRealtimeStatus('offline');
+          const msg = 'Network error while uploading logo. Please check connection and retry.';
+          showToast(msg, 'error');
+          resolve({ ok: false, error: msg });
+        };
+        xhr.send(payload);
+      });
+    },
+    [logoMeta.maxLogoSizeMb, setState, showToast]
+  );
+
+  const removePermanentLogo = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    if (currentStaffRef.current?.role !== 'admin') {
+      const msg = 'Only Admin can remove the restaurant logo.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+    setRealtimeStatus('syncing');
+    try {
+      const res = await fetch('/api/media/logo', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirm: true,
+          actorRole: currentStaffRef.current.role,
+          actorName: currentStaffRef.current.name,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string; removedAt?: string };
+      if (!res.ok || !json.ok) {
+        const msg = json.error || 'Could not remove restaurant logo.';
+        setRealtimeStatus('online');
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      const removedIso = json.removedAt || new Date().toISOString();
+      setLogoMeta((prev) => ({
+        ...prev,
+        logoUrl: '',
+        fileName: '',
+        mimeType: '',
+        sizeBytes: 0,
+        originalName: '',
+        removedAt: removedIso,
+      }));
+      setState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          logoDataUrl: '',
+          logoStoragePath: '',
+          logoMimeType: '',
+          logoSizeBytes: 0,
+          logoOriginalName: '',
+          logoRemovedAt: removedIso,
+        },
+      }));
+      setRealtimeStatus('online');
+      setLastSyncedAt(removedIso);
+      showToast('Restaurant logo removed across all devices.', 'info');
+      return { ok: true };
+    } catch {
+      setRealtimeStatus('offline');
+      const msg = 'Network error while removing logo.';
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+  }, [setState, showToast]);
+
+  const updateLogoStorageLimit = useCallback(
+    async (maxMb: number): Promise<{ ok: boolean; error?: string }> => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        const msg = 'Only Admin can change storage upload limits.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      const clamped = Math.round(maxMb);
+      if (!Number.isFinite(clamped) || clamped < 1 || clamped > 100) {
+        const msg = 'Upload limit must be between 1 MB and 100 MB.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      try {
+        const res = await fetch('/api/media/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            maxLogoSizeMb: clamped,
+            actorRole: currentStaffRef.current.role,
+          }),
+        });
+        const json = (await res.json()) as { ok?: boolean; error?: string; maxLogoSizeMb?: number };
+        if (!res.ok || !json.ok) {
+          const msg = json.error || 'Could not update upload limit.';
+          showToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+        const savedLimit = json.maxLogoSizeMb || clamped;
+        setLogoMeta((prev) => ({ ...prev, maxLogoSizeMb: savedLimit }));
+        setState((prev) => ({
+          ...prev,
+          settings: { ...prev.settings, maxLogoSizeMb: savedLimit },
+        }));
+        showToast(`Logo upload limit updated to ${savedLimit} MB`, 'success');
+        return { ok: true };
+      } catch {
+        const msg = 'Network error while saving upload limit.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+    },
+    [setState, showToast]
+  );
+
+  // Immediately report active logged-in staff member to Admin Connected Devices list
+  useEffect(() => {
+    if (!sharedHubHydratedRef.current) return;
+    const info = detectDeviceInfo(typeof navigator !== 'undefined' ? navigator.userAgent : '');
+    fetch('/api/shared-state/devices/heartbeat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: deviceIdRef.current,
+        name: info.name,
+        platform: info.platform,
+        browser: info.browser,
+        staffId: currentStaff?.id ?? null,
+        staffName: currentStaff?.name ?? null,
+        staffRole: currentStaff?.role ?? null,
+      }),
+    }).catch(() => {});
+  }, [currentStaff]);
+
   // Keep active staff identity synced with live staff list (never auto-logout active user)
   useEffect(() => {
     if (!currentStaff) return;
@@ -1189,13 +2319,20 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const dirty = [...syncMetaRef.current.dirtyBundles];
     if (dirty.length === 0) return;
 
-    const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+    const workspaceId = SHARED_WORKSPACE_ID;
     const snapshot = stateRef.current;
     const nowMs = Date.now();
 
     const bundleMap: Record<string, { recordType: string; payload: unknown }> = {
       orders_bundle: { recordType: 'orders', payload: fitArrayToFirestoreSize(snapshot.orders, 250) },
       tables_bundle: { recordType: 'tables', payload: snapshot.tables },
+      table_layout_bundle: {
+        recordType: 'table_layout',
+        payload: {
+          tableLayoutConfig: snapshot.tableLayoutConfig,
+          tableTemplates: fitArrayToFirestoreSize(snapshot.tableTemplates, 25),
+        },
+      },
       shifts_bundle: { recordType: 'shifts', payload: fitArrayToFirestoreSize(snapshot.shifts, 120) },
       expenses_bundle: { recordType: 'expenses', payload: fitArrayToFirestoreSize(snapshot.expenses, 200) },
       purchases_bundle: { recordType: 'purchases', payload: fitArrayToFirestoreSize(snapshot.purchases, 200) },
@@ -1246,7 +2383,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const stamp = syncMetaRef.current.bundleUpdatedAt[bundleKey] || nowMs;
         try {
           await setDoc(
-            doc(db, 'tenants', tenantId, 'records', bundleKey),
+            doc(db, 'workspaces', workspaceId, 'records', bundleKey),
             {
               ownerUid: cloudUser.uid,
               recordType: entry.recordType,
@@ -1315,10 +2452,10 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistTablesImmediately = useCallback(
     (nextTables: RestaurantTable[], nextOrders?: Order[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       const stamp = Date.now();
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'tables_bundle'),
+        doc(db, 'workspaces', workspaceId, 'records', 'tables_bundle'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'tables',
@@ -1332,7 +2469,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       if (nextOrders) {
         setDoc(
-          doc(db, 'tenants', tenantId, 'records', 'orders_bundle'),
+          doc(db, 'workspaces', workspaceId, 'records', 'orders_bundle'),
           {
             ownerUid: cloudUser.uid,
             recordType: 'orders',
@@ -1350,9 +2487,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistCustomersImmediately = useCallback(
     (nextCustomers: Customer[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'customers_bundle'),
+        doc(db, 'workspaces', workspaceId, 'records', 'customers_bundle'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'customers',
@@ -1371,9 +2508,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistShiftsImmediately = useCallback(
     (nextShifts: CashierShift[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'shifts_bundle'),
+        doc(db, 'workspaces', workspaceId, 'records', 'shifts_bundle'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'shifts',
@@ -1392,9 +2529,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistReceiptSettingsImmediately = useCallback(
     (nextSettings: RestaurantSettings) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'receipt_settings'),
+        doc(db, 'workspaces', workspaceId, 'records', 'receipt_settings'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'receipt_settings',
@@ -1418,12 +2555,33 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [cloudSyncActive, cloudUser]
   );
 
+  const persistAppSharingImmediately = useCallback(
+    (nextSettings: RestaurantSettings) => {
+      if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
+      const workspaceId = SHARED_WORKSPACE_ID;
+      setDoc(
+        doc(db, 'workspaces', workspaceId, 'records', 'app_sharing_settings'),
+        {
+          ownerUid: cloudUser.uid,
+          recordType: 'app_sharing_settings',
+          payload: normalizeAppSharingConfig(nextSettings.appSharing),
+          clientUpdatedAt: Date.now(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch((err) => {
+        console.warn('Immediate app sharing settings sync failed:', err?.message);
+      });
+    },
+    [cloudSyncActive, cloudUser]
+  );
+
   const persistIssuedReceiptsImmediately = useCallback(
     (nextReceipts: IssuedReceipt[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'issued_receipts'),
+        doc(db, 'workspaces', workspaceId, 'records', 'issued_receipts'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'issued_receipts',
@@ -1442,9 +2600,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistPrintHistoryImmediately = useCallback(
     (nextHistory: PrintHistoryEntry[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'print_history'),
+        doc(db, 'workspaces', workspaceId, 'records', 'print_history'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'print_history',
@@ -1502,8 +2660,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         auditLogs: [entry, ...prev.auditLogs].slice(0, 250),
       }));
       if (cloudSyncActive && cloudUser && cloudUser.emailVerified) {
-        const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
-        setDoc(doc(db, 'tenants', tenantId, 'auditLogs', entry.id), {
+        const workspaceId = SHARED_WORKSPACE_ID;
+        setDoc(doc(db, 'workspaces', workspaceId, 'auditLogs', entry.id), {
           id: entry.id,
           ownerUid: cloudUser.uid,
           actorName: entry.actorName.slice(0, 100),
@@ -1561,9 +2719,39 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: false, error: 'Incorrect PIN. Please try again.' };
       }
       const now = new Date().toISOString();
-      const activeMember = { ...member, online: true, lastActiveAt: now };
-      const nextScreen: ScreenId =
+      const activeMember = { ...member, online: true, lastActiveAt: now, updatedAt: now };
+      let nextScreen: ScreenId =
         member.role === 'kitchen' ? 'kitchen_kds' : member.role === 'barista' ? 'barista_kds' : 'welcome';
+
+      // Respect pending deep-link URL (?link=...) after verifying credentials
+      try {
+        const pendingLinkId = sessionStorage.getItem(PENDING_LINK_STORAGE_KEY);
+        if (pendingLinkId) {
+          sessionStorage.removeItem(PENDING_LINK_STORAGE_KEY);
+          const def = getSystemLinkById(pendingLinkId);
+          if (def && def.id !== 'main' && def.id !== 'staff') {
+            const active = isSystemLinkActive(stateRef.current.settings.appSharing, def.id);
+            if (!active && member.role !== 'admin') {
+              showToast(`${def.label.replace(' URL', '')} is currently disabled by Admin.`, 'error');
+            } else if (def.targetScreen === 'admin') {
+              if (member.role === 'admin' || member.role === 'manager' || member.permissions.canViewReports || member.permissions.canManageStock) {
+                nextScreen = 'admin';
+                if (def.targetAdminTab) {
+                  localStorage.setItem(ADMIN_TAB_STORAGE_KEY, def.targetAdminTab);
+                }
+              }
+            } else {
+              nextScreen = def.targetScreen;
+            }
+            if (typeof window !== 'undefined') {
+              window.history.replaceState({}, '', def.path || '/');
+            }
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+
       sessionMetaRef.current = {
         sessionId: createSessionId(),
         loggedInAt: now,
@@ -1574,7 +2762,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setState((prev) => ({
         ...prev,
         staff: prev.staff.map((s) =>
-          s.id === member.id ? { ...s, online: true, lastActiveAt: now } : s
+          s.id === member.id ? { ...s, online: true, lastActiveAt: now, updatedAt: now } : s
         ),
         terminals: prev.terminals.map((t) =>
           t.type === (member.role === 'kitchen' ? 'kitchen' : member.role === 'barista' ? 'barista' : member.role === 'cashier' ? 'cashier' : 'waiter')
@@ -1587,17 +2775,18 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setScreen(nextScreen);
       return { ok: true };
     },
-    [addLog, persistSessionNow, setState]
+    [addLog, persistSessionNow, setState, showToast]
   );
 
   const logoutStaff = useCallback(() => {
     if (currentStaffRef.current) {
       const leaving = currentStaffRef.current;
+      const now = new Date().toISOString();
       addLog('Staff Logout', 'Auth', `${leaving.name} signed out`, leaving);
       setState((prev) => ({
         ...prev,
         staff: prev.staff.map((s) =>
-          s.id === leaving.id ? { ...s, lastActiveAt: new Date().toISOString() } : s
+          s.id === leaving.id ? { ...s, online: false, lastActiveAt: now, updatedAt: now } : s
         ),
       }));
     }
@@ -1655,10 +2844,10 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistLanguageImmediately = useCallback(
     (nextSettings: RestaurantSettings) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       const safeTenantLang = ['en', 'so', 'ar'].includes(nextSettings.language) ? nextSettings.language : 'en';
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'language_settings'),
+        doc(db, 'workspaces', workspaceId, 'records', 'language_settings'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'language_settings',
@@ -1674,7 +2863,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('Immediate language sync failed:', err?.message);
       });
       setDoc(
-        doc(db, 'tenants', tenantId),
+        doc(db, 'workspaces', workspaceId),
         {
           ownerUid: cloudUser.uid,
           restaurantName: nextSettings.restaurantName.slice(0, 120),
@@ -1711,10 +2900,24 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         showToast('Only Admin can change the default receipt design or receipt settings.', 'error');
         return;
       }
+      const touchesAppSharing = 'appSharing' in patch;
+      if (touchesAppSharing && currentStaff?.role !== 'admin') {
+        showToast('Only Admin has permission to manage app sharing and system links.', 'error');
+        return;
+      }
 
       const nextSettings: RestaurantSettings = {
         ...stateRef.current.settings,
         ...patch,
+        ...(touchesAppSharing
+          ? {
+              appSharing: {
+                ...normalizeAppSharingConfig(patch.appSharing),
+                updatedAt: new Date().toISOString(),
+                updatedBy: currentStaff?.name || 'Admin',
+              },
+            }
+          : {}),
       };
       if (touchesLanguage) {
         setRuntimeLanguageConfig(nextSettings.customTranslations, nextSettings.availableLanguages);
@@ -1735,6 +2938,15 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           `Active language: ${nextSettings.language} (${(nextSettings.availableLanguages || DEFAULT_LANGUAGES).length} configured)`
         );
       }
+      if (touchesAppSharing) {
+        persistAppSharingImmediately(nextSettings);
+        const disabledCount = nextSettings.appSharing?.disabledLinks.length || 0;
+        addLog(
+          'Updated App Sharing Links',
+          'AppSharing',
+          `Disabled sections: ${disabledCount}`
+        );
+      }
       if (touchesReceipt) {
         persistReceiptSettingsImmediately(nextSettings);
         if ('receiptConfig' in patch) {
@@ -1747,11 +2959,11 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else {
           addLog('Updated System Settings', 'Settings', Object.keys(patch).join(', '));
         }
-      } else if (!touchesLanguage) {
+      } else if (!touchesLanguage && !touchesAppSharing) {
         addLog('Updated System Settings', 'Settings', Object.keys(patch).join(', '));
       }
     },
-    [addLog, currentStaff, persistLanguageImmediately, persistReceiptSettingsImmediately, showToast]
+    [addLog, currentStaff, persistAppSharingImmediately, persistLanguageImmediately, persistReceiptSettingsImmediately, showToast]
   );
 
   const updateReceiptConfig = useCallback(
@@ -1973,18 +3185,21 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const pinHash = member.newPin
         ? await hashPinAsync(member.newPin)
         : member.existingPinHash || (await hashPinAsync('2288'));
+      const now = new Date().toISOString();
       const full: StaffMember = {
         id: member.id,
         name: member.name,
         initials: member.initials,
         role: member.role,
         title: member.title,
+        phone: member.phone?.trim() || undefined,
         pinHash,
         avatarColor: member.avatarColor,
         photoUrl: member.photoUrl,
         active: member.active,
         online: member.online,
-        lastActiveAt: new Date().toISOString(),
+        lastActiveAt: now,
+        updatedAt: now,
         permissions: member.permissions,
       };
       setState((prev) => {
@@ -2004,6 +3219,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteStaff = useCallback(
     (staffId: string) => {
       const target = stateRef.current.staff.find((s) => s.id === staffId);
+      allowDeletesForKeysRef.current.add('staff');
       setState((prev) => ({
         ...prev,
         staff: prev.staff.filter((s) => s.id !== staffId),
@@ -2107,6 +3323,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...prev,
         tables: nextTables,
       }));
+      allowDeletesForKeysRef.current.add('tables');
       persistTablesImmediately(nextTables);
       addLog(
         'Deleted Table',
@@ -2121,9 +3338,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistSectionsImmediately = useCallback(
     (nextSections: string[]) => {
       if (!cloudSyncActive || !cloudUser || !cloudUser.emailVerified) return;
-      const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+      const workspaceId = SHARED_WORKSPACE_ID;
       setDoc(
-        doc(db, 'tenants', tenantId, 'records', 'table_sections'),
+        doc(db, 'workspaces', workspaceId, 'records', 'table_sections'),
         {
           ownerUid: cloudUser.uid,
           recordType: 'table_sections',
@@ -2213,6 +3430,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (stateRef.current.tableSections.length <= 1) {
         return { ok: false, error: 'At least one table section must remain.' };
       }
+      allowDeletesForKeysRef.current.add('tableSections');
       const nextSections = stateRef.current.tableSections.filter((s) => s !== name);
       stateRef.current = { ...stateRef.current, tableSections: nextSections };
       setState(stateRef.current);
@@ -2221,6 +3439,154 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { ok: true };
     },
     [addLog, currentStaff, persistSectionsImmediately]
+  );
+
+  const updateTableLayoutConfig = useCallback(
+    (patch: Partial<TableLayoutConfig>): ActionResult => {
+      const canManage =
+        currentStaff?.role === 'admin' ||
+        currentStaff?.role === 'manager' ||
+        Boolean(currentStaff?.permissions.canManageTables);
+      // Non-admins can still switch their local viewing mode safely, while admins persist theme/colors globally
+      if (!canManage) {
+        const safeViewOnly: Partial<TableLayoutConfig> = {};
+        if (patch.viewMode) safeViewOnly.viewMode = patch.viewMode;
+        if (patch.gridColumns) safeViewOnly.gridColumns = patch.gridColumns;
+        if (typeof patch.showChairs === 'boolean') safeViewOnly.showChairs = patch.showChairs;
+        if (typeof patch.showLiveBill === 'boolean') safeViewOnly.showLiveBill = patch.showLiveBill;
+        if (Object.keys(safeViewOnly).length === 0) {
+          return { ok: false, error: 'Only Admin or authorized Managers can customize table themes and status colors.' };
+        }
+        const merged = normalizeTableLayoutConfig({ ...stateRef.current.tableLayoutConfig, ...safeViewOnly });
+        applyRemoteState((prev) => ({ ...prev, tableLayoutConfig: merged }));
+        return { ok: true };
+      }
+      const nextConfig = normalizeTableLayoutConfig({
+        ...stateRef.current.tableLayoutConfig,
+        ...patch,
+      });
+      setState((prev) => ({ ...prev, tableLayoutConfig: nextConfig }));
+      if (cloudSyncActive && cloudUser && cloudUser.emailVerified) {
+        setDoc(
+          doc(db, 'workspaces', SHARED_WORKSPACE_ID, 'records', 'table_layout_bundle'),
+          {
+            ownerUid: cloudUser.uid,
+            recordType: 'table_layout',
+            payload: {
+              tableLayoutConfig: nextConfig,
+              tableTemplates: fitArrayToFirestoreSize(stateRef.current.tableTemplates, 25),
+            },
+            clientUpdatedAt: Date.now(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+      addLog('Updated Table Design', 'Tables', `Theme: ${nextConfig.themeId} · View: ${nextConfig.viewMode}`);
+      return { ok: true };
+    },
+    [addLog, applyRemoteState, cloudSyncActive, cloudUser, currentStaff, setState]
+  );
+
+  const saveTableLayoutTemplate = useCallback(
+    (name: string): ActionResult => {
+      const canManage =
+        currentStaff?.role === 'admin' ||
+        currentStaff?.role === 'manager' ||
+        Boolean(currentStaff?.permissions.canManageTables);
+      if (!canManage) {
+        return { ok: false, error: 'Only Admin or authorized Managers can save table templates.' };
+      }
+      const tpl = buildLayoutTemplate(
+        name,
+        stateRef.current.tables,
+        stateRef.current.tableLayoutConfig,
+        currentStaff?.name || 'Admin'
+      );
+      const nextTemplates = [tpl, ...stateRef.current.tableTemplates].slice(0, 30);
+      setState((prev) => ({ ...prev, tableTemplates: nextTemplates }));
+      addLog('Saved Table Template', 'Tables', `Saved layout "${tpl.name}" (${tpl.tables.length} tables)`);
+      showToast(`Saved template "${tpl.name}"`, 'success');
+      return { ok: true };
+    },
+    [addLog, currentStaff, setState, showToast]
+  );
+
+  const applyTableLayoutTemplate = useCallback(
+    (templateId: string): ActionResult => {
+      const canManage =
+        currentStaff?.role === 'admin' ||
+        currentStaff?.role === 'manager' ||
+        Boolean(currentStaff?.permissions.canManageTables);
+      if (!canManage) {
+        return { ok: false, error: 'Only Admin or authorized Managers can apply table templates.' };
+      }
+      const tpl = stateRef.current.tableTemplates.find((t) => t.id === templateId);
+      if (!tpl) return { ok: false, error: 'Template not found.' };
+      const nextTables = applyTemplateToTables(stateRef.current.tables, tpl);
+      const nextConfig = normalizeTableLayoutConfig({
+        ...stateRef.current.tableLayoutConfig,
+        ...(tpl.layoutConfig || {}),
+      });
+      setState((prev) => ({ ...prev, tables: nextTables, tableLayoutConfig: nextConfig }));
+      persistTablesImmediately(nextTables);
+      addLog('Applied Table Template', 'Tables', `Applied "${tpl.name}" (active orders preserved)`);
+      showToast(`Applied "${tpl.name}" — active orders preserved`, 'success');
+      return { ok: true };
+    },
+    [addLog, currentStaff, persistTablesImmediately, setState, showToast]
+  );
+
+  const deleteTableLayoutTemplate = useCallback(
+    (templateId: string): ActionResult => {
+      const canManage =
+        currentStaff?.role === 'admin' ||
+        currentStaff?.role === 'manager' ||
+        Boolean(currentStaff?.permissions.canManageTables);
+      if (!canManage) {
+        return { ok: false, error: 'Only Admin or authorized Managers can delete table templates.' };
+      }
+      const target = stateRef.current.tableTemplates.find((t) => t.id === templateId);
+      if (!target) return { ok: false, error: 'Template not found.' };
+      allowDeletesForKeysRef.current.add('tableTemplates');
+      setState((prev) => ({
+        ...prev,
+        tableTemplates: prev.tableTemplates.filter((t) => t.id !== templateId),
+      }));
+      addLog('Deleted Table Template', 'Tables', `Removed "${target.name}"`);
+      return { ok: true };
+    },
+    [addLog, currentStaff, setState]
+  );
+
+  const updateTablePositionAndSize = useCallback(
+    (
+      tableId: string,
+      geom: { x?: number; y?: number; width?: number; height?: number; rotation?: number }
+    ) => {
+      const canManage =
+        currentStaff?.role === 'admin' ||
+        currentStaff?.role === 'manager' ||
+        Boolean(currentStaff?.permissions.canManageTables);
+      if (!canManage) return;
+      const nowIso = new Date().toISOString();
+      const nextTables = stateRef.current.tables.map((t) =>
+        t.id === tableId
+          ? {
+              ...t,
+              ...(typeof geom.x === 'number' ? { x: geom.x } : {}),
+              ...(typeof geom.y === 'number' ? { y: geom.y } : {}),
+              ...(typeof geom.width === 'number' ? { width: geom.width } : {}),
+              ...(typeof geom.height === 'number' ? { height: geom.height } : {}),
+              ...(typeof geom.rotation === 'number' ? { rotation: geom.rotation } : {}),
+              updatedAt: nowIso,
+            }
+          : t
+      );
+      setState((prev) => ({ ...prev, tables: nextTables }));
+      persistTablesImmediately(nextTables);
+    },
+    [currentStaff, persistTablesImmediately, setState]
   );
 
   const setTableStatus = useCallback(
@@ -2232,7 +3598,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ...t,
               status,
               updatedAt: new Date().toISOString(),
-              ...(status === 'available' || status === 'cleaning'
+              ...(status === 'available' || status === 'cleaning' || status === 'out_of_service'
                 ? { assignedWaiterId: null, assignedWaiterName: null, currentOrderId: null, openedAt: null }
                 : {}),
             }
@@ -2244,6 +3610,111 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     [addLog, persistTablesImmediately]
   );
+
+  const toggleTableDisabled = useCallback(
+    (tableId: string, disabled: boolean): ActionResult => {
+      const canManage =
+        currentStaff?.role === 'admin' ||
+        currentStaff?.role === 'manager' ||
+        Boolean(currentStaff?.permissions.canManageTables);
+      if (!canManage) {
+        return { ok: false, error: 'Only Admin or authorized Managers can disable or enable tables.' };
+      }
+      const target = stateRef.current.tables.find((t) => t.id === tableId);
+      if (!target) return { ok: false, error: 'Table not found.' };
+      if (disabled) {
+        const unpaid = stateRef.current.orders.find(
+          (o) =>
+            (o.id === target.currentOrderId || o.tableId === target.id || o.tableNumber === target.number) &&
+            !['paid', 'cancelled', 'refunded'].includes(o.status)
+        );
+        if (unpaid) {
+          return { ok: false, error: `Cannot disable ${target.number}: unpaid order ${unpaid.orderNumber} is open.` };
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const nextTables = stateRef.current.tables.map((t) =>
+        t.id === tableId
+          ? {
+              ...t,
+              disabled,
+              status: (disabled ? 'out_of_service' : t.isVip ? 'vip' : 'available') as TableStatus,
+              updatedAt: nowIso,
+            }
+          : t
+      );
+      setState((prev) => ({ ...prev, tables: nextTables }));
+      persistTablesImmediately(nextTables);
+      addLog(disabled ? 'Disabled Table' : 'Enabled Table', 'Tables', `${target.number}`);
+      showToast(disabled ? `${target.number} disabled` : `${target.number} re-enabled`, 'info');
+      return { ok: true };
+    },
+    [addLog, currentStaff, persistTablesImmediately, showToast]
+  );
+
+  const saveTableDraftCart = useCallback(
+    (tableId: string, draft: Omit<TableDraftCart, 'tableId' | 'updatedAt'>) => {
+      if (!tableId) return;
+      const nowIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        tableDrafts: {
+          ...prev.tableDrafts,
+          [tableId]: {
+            ...draft,
+            tableId,
+            updatedAt: nowIso,
+            updatedBy: currentStaffRef.current?.name || 'Staff',
+          },
+        },
+      }));
+    },
+    [setState]
+  );
+
+  const clearTableDraftCart = useCallback(
+    (tableId: string) => {
+      if (!tableId) return;
+      const nowIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        tableDrafts: {
+          ...prev.tableDrafts,
+          [tableId]: {
+            tableId,
+            items: [],
+            notes: '',
+            discountInput: '',
+            customerId: '',
+            submissionKey: `draft-${tableId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            updatedAt: nowIso,
+            updatedBy: currentStaffRef.current?.name || 'Staff',
+          },
+        },
+      }));
+    },
+    [setState]
+  );
+
+  const ensureAll99Tables = useCallback((): ActionResult => {
+    const canManage =
+      currentStaff?.role === 'admin' ||
+      currentStaff?.role === 'manager' ||
+      Boolean(currentStaff?.permissions.canManageTables);
+    if (!canManage) {
+      return { ok: false, error: 'Only Admin or authorized Managers can regenerate tables to 99.' };
+    }
+    const upgraded = ensure99Tables(stateRef.current.tables);
+    setState((prev) => ({
+      ...prev,
+      tables: upgraded,
+      settings: { ...prev.settings, tables99Initialized: true },
+    }));
+    persistTablesImmediately(upgraded);
+    addLog('Verified 99 Tables', 'Tables', `Ensured T-01..T-99 (${upgraded.length} total tables)`);
+    showToast(`All ${upgraded.length} tables (T-01 to T-99) are ready`, 'success');
+    return { ok: true };
+  }, [addLog, currentStaff, persistTablesImmediately, setState, showToast]);
 
   const assignWaiterToTable = useCallback(
     (tableId: string, waiterId: string | null) => {
@@ -3585,11 +5056,11 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         let finalChunkCount = chunks.length;
 
         if (cloudSyncActive && cloudUser && cloudUser.emailVerified && chunks.length > 0) {
-          const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+          const workspaceId = SHARED_WORKSPACE_ID;
           for (let i = 0; i < chunks.length; i += 1) {
             const chunkDocId = `media_chunk_${asset.id}_${i}`.slice(0, 128);
             await setDoc(
-              doc(db, 'tenants', tenantId, 'records', chunkDocId),
+              doc(db, 'workspaces', workspaceId, 'records', chunkDocId),
               {
                 ownerUid: cloudUser.uid,
                 recordType: 'media_chunk',
@@ -3640,13 +5111,14 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         await deleteMediaDataLocal(assetId);
         if (cloudSyncActive && cloudUser && cloudUser.emailVerified && target.chunkCount > 0) {
-          const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+          const workspaceId = SHARED_WORKSPACE_ID;
           await Promise.all(
             Array.from({ length: target.chunkCount }).map((_, i) =>
-              deleteDoc(doc(db, 'tenants', tenantId, 'records', `media_chunk_${assetId}_${i}`.slice(0, 128))).catch(() => {})
+              deleteDoc(doc(db, 'workspaces', workspaceId, 'records', `media_chunk_${assetId}_${i}`.slice(0, 128))).catch(() => {})
             )
           );
         }
+        allowDeletesForKeysRef.current.add('mediaAssets');
         setState((prev) => ({
           ...prev,
           mediaAssets: prev.mediaAssets.filter((a) => a.id !== assetId),
@@ -3671,11 +5143,11 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (cloudSyncActive && cloudUser && cloudUser.emailVerified && asset.chunkCount > 0) {
         try {
-          const tenantId = `t_${cloudUser.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}`;
+          const workspaceId = SHARED_WORKSPACE_ID;
           const fetched: Array<{ index: number; data: string }> = [];
           for (let i = 0; i < asset.chunkCount; i += 1) {
             const snap = await getDoc(
-              doc(db, 'tenants', tenantId, 'records', `media_chunk_${assetId}_${i}`.slice(0, 128))
+              doc(db, 'workspaces', workspaceId, 'records', `media_chunk_${assetId}_${i}`.slice(0, 128))
             );
             if (!snap.exists()) break;
             const d = snap.data() as { chunkIndex?: number; data?: string };
@@ -3699,7 +5171,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const applyLogoFromMedia = useCallback(
     (asset: MediaAsset): ActionResult => {
-      updateSettings({ logoDataUrl: asset.thumbnailUrl });
+      const nowIso = new Date().toISOString();
+      updateSettings({ logoDataUrl: asset.thumbnailUrl, logoUpdatedAt: nowIso, logoRemovedAt: undefined });
       addLog('Updated Restaurant Logo', 'Media Manager', `Set logo from "${asset.name}"`.slice(0, 480));
       showToast('Restaurant logo updated across all terminals & receipts', 'success');
       return { ok: true };
@@ -3830,13 +5303,239 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           // ignore
         }
       });
+      es.addEventListener('cache_refresh', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as {
+            buildId?: string;
+            releaseVersion?: string;
+            at?: string;
+            triggeredBy?: string;
+          };
+          void (async () => {
+            await purgeOutdatedAppCaches({ forceAll: false });
+            const health = await inspectCacheAndSWHealth();
+            setLiveUpdateStatus((prev) => ({ ...prev, cacheHealth: health }));
+            const targetBuild = payload.buildId || clientBuildRef.current.buildId;
+            if (isNewerBuildAvailable(clientBuildRef.current.buildId, payload.buildId)) {
+              if (canSafelyAutoRefresh(isCheckoutModalOpen(), !navigator.onLine)) {
+                await applyBuildUpdateAndReload(targetBuild, { force: true });
+              } else {
+                setLiveUpdateBanner({
+                  version: payload.releaseVersion || stateRef.current.appVersion,
+                  summary: `Cache cleared & new build ready (triggered by ${payload.triggeredBy || 'Admin'}). Tap Apply to refresh without losing your session.`,
+                  at: payload.at || new Date().toISOString(),
+                  isBuildUpdate: true,
+                  buildId: targetBuild,
+                });
+              }
+            } else {
+              showToast('Device caches refreshed automatically. Latest version active.', 'info');
+            }
+          })();
+        } catch {
+          // ignore
+        }
+      });
     } catch {
       // SSE unsupported or offline
     }
     return () => {
       es?.close();
     };
-  }, [applyRemoteState]);
+  }, [applyRemoteState, showToast]);
+
+  const checkForLiveUpdates = useCallback(async () => {
+    setLiveUpdateStatus((prev) => ({ ...prev, checkState: 'checking', lastError: null }));
+    try {
+      const [manifest, health] = await Promise.all([
+        fetchRemoteBuildManifest(),
+        inspectCacheAndSWHealth(),
+      ]);
+      const nowIso = new Date().toISOString();
+      if (!manifest) {
+        setLiveUpdateStatus((prev) => ({
+          ...prev,
+          checkState: 'error',
+          lastCheckedAt: nowIso,
+          lastError: 'Could not reach the live update manifest. Retrying automatically.',
+          cacheHealth: health,
+        }));
+        return;
+      }
+      const hasNewBuild = isNewerBuildAvailable(clientBuildRef.current.buildId, manifest.buildId);
+      setLiveUpdateStatus((prev) => ({
+        ...prev,
+        remoteManifest: manifest,
+        updateAvailable: hasNewBuild,
+        checkState: hasNewBuild ? 'update_available' : 'up_to_date',
+        lastCheckedAt: nowIso,
+        lastError: null,
+        cacheHealth: health,
+      }));
+      if (hasNewBuild) {
+        await purgeOutdatedAppCaches({ forceAll: false });
+        if (canSafelyAutoRefresh(isCheckoutModalOpen(), typeof navigator !== 'undefined' && !navigator.onLine)) {
+          await applyBuildUpdateAndReload(manifest.buildId);
+        } else {
+          setLiveUpdateBanner({
+            version: manifest.releaseVersion || manifest.version,
+            summary: 'A new approved version is ready. Finish checkout and apply cleanly without losing your session.',
+            at: nowIso,
+            isBuildUpdate: true,
+            buildId: manifest.buildId,
+          });
+        }
+      }
+    } catch (err) {
+      setLiveUpdateStatus((prev) => ({
+        ...prev,
+        checkState: 'error',
+        lastCheckedAt: new Date().toISOString(),
+        lastError: err instanceof Error ? err.message : 'Update check failed.',
+      }));
+    }
+  }, []);
+
+  const applyPendingBuildUpdate = useCallback(async (force = false) => {
+    const targetBuild = liveUpdateStatus.remoteManifest?.buildId || clientBuildRef.current.buildId;
+    await applyBuildUpdateAndReload(targetBuild, { force });
+  }, [liveUpdateStatus.remoteManifest]);
+
+  const broadcastCacheRefreshAllDevices = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+    connectedTerminals?: number;
+  }> => {
+    if (currentStaffRef.current?.role !== 'admin') {
+      return { ok: false, error: 'Only Admin can refresh caches across all devices.' };
+    }
+    try {
+      const resp = await fetch('/api/live-update/clear-cache-signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actorRole: 'admin',
+          actorName: currentStaffRef.current?.name || 'Admin',
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string; connectedTerminals?: number };
+      if (!resp.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Could not trigger cache refresh.' };
+      }
+      await purgeOutdatedAppCaches({ forceAll: false });
+      const health = await inspectCacheAndSWHealth();
+      setLiveUpdateStatus((prev) => ({ ...prev, cacheHealth: health }));
+      showToast(`Sent live cache refresh to ${data.connectedTerminals || 1} connected device(s).`, 'success');
+      return { ok: true, connectedTerminals: data.connectedTerminals };
+    } catch {
+      return { ok: false, error: 'Network error while sending cache refresh signal.' };
+    }
+  }, [showToast]);
+
+  const restoreLastWorkingServerRelease = useCallback(
+    async (reason?: string): Promise<{ ok: boolean; error?: string; version?: string }> => {
+      if (currentStaffRef.current?.role !== 'admin') {
+        return { ok: false, error: 'Only Admin can restore the last working version.' };
+      }
+      try {
+        const resp = await fetch('/api/live-update/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            actorRole: 'admin',
+            actorName: currentStaffRef.current?.name || 'Admin',
+            reason,
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          error?: string;
+          release?: { version: string; businessRules?: BusinessRulesConfig };
+          deployment?: DeploymentRecord;
+        };
+        if (!resp.ok || !data.ok || !data.release) {
+          return { ok: false, error: data.error || 'Could not restore last working version.' };
+        }
+        applyRemoteState((prev) => ({
+          ...prev,
+          appVersion: data.release!.version,
+          businessRules: data.release!.businessRules
+            ? normalizeBusinessRules(data.release!.businessRules)
+            : prev.businessRules,
+          deployments: data.deployment
+            ? [data.deployment, ...prev.deployments.filter((d) => d.id !== data.deployment!.id)].slice(0, 40)
+            : prev.deployments,
+        }));
+        showToast(`Restored last working version v${data.release.version}.`, 'success');
+        return { ok: true, version: data.release.version };
+      } catch {
+        return { ok: false, error: 'Network error while restoring previous version.' };
+      }
+    },
+    [applyRemoteState, showToast]
+  );
+
+  // Automatic background version checks: on load, every 60s, on tab refocus, and on reconnect
+  useEffect(() => {
+    void checkForLiveUpdates();
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void checkForLiveUpdates();
+      }
+    }, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForLiveUpdates();
+      }
+    };
+    const onOnline = () => {
+      void checkForLiveUpdates();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [checkForLiveUpdates]);
+
+  // Register PWA Service Worker in production builds for automatic asset cache updates
+  useEffect(() => {
+    if (!import.meta.env.PROD || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    void import('virtual:pwa-register')
+      .then(({ registerSW }) => {
+        const updateSW = registerSW({
+          immediate: true,
+          onNeedRefresh() {
+            void (async () => {
+              await purgeOutdatedAppCaches({ forceAll: false });
+              if (canSafelyAutoRefresh(isCheckoutModalOpen(), !navigator.onLine)) {
+                await updateSW(true);
+              } else {
+                setLiveUpdateBanner({
+                  version: stateRef.current.appVersion,
+                  summary: 'A new app update is downloaded and ready. Tap Apply after finishing checkout.',
+                  at: new Date().toISOString(),
+                  isBuildUpdate: true,
+                });
+              }
+            })();
+          },
+          onRegisteredSW(_url, reg) {
+            if (!reg) return;
+            window.setInterval(() => {
+              void reg.update().catch(() => undefined);
+            }, 60_000);
+          },
+        });
+      })
+      .catch(() => {
+        // Ignore if virtual module unavailable
+      });
+  }, []);
 
   const applyAIProposal = useCallback(
     (
@@ -4326,6 +6025,24 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     viewPrintUnlocked,
     openShift,
     connectedTerminalsCount,
+    connectedDevicesCount,
+    connectedDevicesList,
+    currentDeviceId: deviceIdRef.current,
+    refreshDevices,
+    setDeviceBlocked,
+    sharedWorkspaceId: SHARED_WORKSPACE_ID,
+    sharedRevision,
+    sharedSyncMode: cloudSyncActive && sharedHubConnected
+      ? 'cloud+live'
+      : sharedHubConnected
+      ? 'live-hub'
+      : 'offline',
+    realtimeStatus,
+    lastSyncedAt,
+    logoMeta,
+    uploadPermanentLogo,
+    removePermanentLogo,
+    updateLogoStorageLimit,
     liveUpdateBanner,
     dismissLiveUpdateBanner,
     navigate,
@@ -4350,11 +6067,20 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addTableSection,
     renameTableSection,
     deleteTableSection,
+    updateTableLayoutConfig,
+    saveTableLayoutTemplate,
+    applyTableLayoutTemplate,
+    deleteTableLayoutTemplate,
+    updateTablePositionAndSize,
     setTableStatus,
     assignWaiterToTable,
     transferTable,
     mergeTables,
     splitTable,
+    toggleTableDisabled,
+    saveTableDraftCart,
+    clearTableDraftCart,
+    ensureAll99Tables,
     upsertCategory,
     deleteCategory,
     upsertMenuItem,
@@ -4395,6 +6121,11 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     createManualBackup,
     rollbackAppVersion,
     publishAppUpdate,
+    liveUpdateStatus,
+    checkForLiveUpdates,
+    applyPendingBuildUpdate,
+    broadcastCacheRefreshAllDevices,
+    restoreLastWorkingServerRelease,
   };
 
   return <POSContext.Provider value={value}>{children}</POSContext.Provider>;
